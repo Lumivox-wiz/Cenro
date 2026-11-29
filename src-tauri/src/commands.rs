@@ -574,6 +574,13 @@ pub fn remove_book(
         if !busy.is_empty() {
             // 置墓碑 = 请 worker 在批次边界收工。这里不删书、不动文件。
             crate::jobs::mark_deleting(&conn, &busy)?;
+            // 旗子只用来提前打断退避/轮询；真正的判断在 worker 每批开头读库
+            for job in &busy {
+                if let Some(control) = state.jobs.control_of(job) {
+                    control.request_cancel();
+                }
+            }
+            state.jobs.notify();
             return Ok(RemoveReport {
                 file_trashed: false,
                 pending: false,
@@ -1872,7 +1879,14 @@ pub fn create_translation_job(
 ) -> Result<crate::jobs::CreateOutcome> {
     let leases = state.jobs.lifecycle.lock();
     let conn = lock_conn(&state)?;
-    crate::jobs::create(&conn, &leases, input)
+    let outcome = crate::jobs::create(&conn, &leases, input)?;
+    drop(conn);
+    drop(leases);
+    // 只有真新建了才需要叫醒：命中既有任务时，它要么在跑（已在锁里），要么被暂停/失败了
+    if outcome.created {
+        state.jobs.notify();
+    }
+    Ok(outcome)
 }
 
 #[tauri::command]
@@ -1911,10 +1925,41 @@ pub fn act_on_translation_job(
         other => return Err(AppError::Other(format!("不认识的任务操作：{other}"))),
     };
     let conn = lock_conn(&state)?;
-    if action == crate::jobs::JobAction::Retry {
-        return crate::jobs::retry(&conn, &id);
+    let result = if action == crate::jobs::JobAction::Retry {
+        crate::jobs::retry(&conn, &id)?
+    } else {
+        crate::jobs::simple_action(&conn, &id, action)?
+    };
+    drop(conn);
+
+    /*
+     * 数据库已经是准的了，旗子只是让 worker **早点**看到：
+     * 暂停要打断 6 秒的退避，继续/重试要让空闲的 worker 别等满 30 秒轮询。
+     * 位子顺序反了也不会出错——批次边界那次读库照样能看见。
+     */
+    match action {
+        crate::jobs::JobAction::Pause => {
+            if let Some(control) = state.jobs.control_of(&id) {
+                control.request_pause();
+            }
+        }
+        crate::jobs::JobAction::Cancel => {
+            if let Some(control) = state.jobs.control_of(&id) {
+                control.request_cancel();
+            }
+        }
+        // 继续 / 重试：旧旗子必须清掉，否则一进循环就又被自己的旗子停住。
+        // 注意是 **clear 而不是 remove**——worker 手里可能正握着一份旧控制块，
+        // 从表里删掉不会影响它，只有把旗子清零才管用。
+        crate::jobs::JobAction::Resume | crate::jobs::JobAction::Retry => {
+            match state.jobs.control_of(&id) {
+                Some(control) => control.clear(),
+                None => state.jobs.drop_control(&id),
+            }
+        }
     }
-    crate::jobs::simple_action(&conn, &id, action)
+    state.jobs.notify();
+    Ok(result)
 }
 
 #[tauri::command]
@@ -1922,13 +1967,24 @@ pub fn delete_translation_job(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<crate::jobs::DeleteOutcome> {
-    let leases = state.jobs.lifecycle.lock();
-    let conn = lock_conn(&state)?;
-    crate::jobs::delete(&conn, &leases, &id)
+    let outcome = {
+        let leases = state.jobs.lifecycle.lock();
+        let conn = lock_conn(&state)?;
+        crate::jobs::delete(&conn, &leases, &id)?
+    };
+    if outcome.cancelling {
+        if let Some(control) = state.jobs.control_of(&id) {
+            control.request_cancel();
+        }
+        state.jobs.notify();
+    }
+    Ok(outcome)
 }
 
-/// worker 健康状态。P1.2.4 之前恒为 idle——但接口先通，
-/// 前端不用等 worker 落地才接线。
+/// worker 健康状态。
+///
+/// 「halted 只发一次事件」不够：事件不留历史，前端错过就永远以为在跑。
+/// 所以事件负责实时、这条命令负责补齐（挂载时查一次，之后每次开面板再查）。
 #[tauri::command]
 pub fn get_translation_worker_status(state: State<'_, AppState>) -> crate::jobs::WorkerStatus {
     state.jobs.status()

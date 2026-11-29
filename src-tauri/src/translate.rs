@@ -30,7 +30,11 @@ pub const PROMPT_VERSION: i64 = 2;
 
 /// 单次请求最多塞多少行。7B 级模型一次给太多行会开始「合并同类项」，
 /// 20 行是实测里还能保持一一对应的上限。
-const CHUNK: usize = 20;
+///
+/// 任务引擎把「一批 = 一次请求」当不变式：`attempts` 是批级的，
+/// 一批里塞 60 行会变成三次请求共用一份重试计数，失败时也说不清是哪一段。
+/// `jobs::validate_new_batches` 用它做上限校验。
+pub const CHUNK: usize = 20;
 
 /// 内容场景。决定「译文的形体」——短句还是成段，这一层改不了风格。
 ///
@@ -108,6 +112,58 @@ pub struct TranslateOutcome {
     pub texts: Vec<String>,
     /// 分几批发出（排查慢的原因时有用）
     pub batches: usize,
+}
+
+/// 失败的三类，决定「能不能自动重试」。分类取决于**发生了什么**，不取决于文案。
+///
+/// 只有这三类，是因为任务引擎的重试策略只有三套：等一会儿再试、按限流节奏等、
+/// 以及「再试一百次也是同一个结果」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureClass {
+    /// 连不上、超时、5xx、响应读一半断了：过一会儿可能就好了
+    Retryable,
+    /// HTTP 429：服务活着，只是让我们慢点
+    RateLimited,
+    /// 401 / 403 / 404、地址填错、返回的不是 JSON：重试只会再撞一次
+    Fatal,
+}
+
+impl FailureClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FailureClass::Retryable => "retryable",
+            FailureClass::RateLimited => "rate_limited",
+            FailureClass::Fatal => "fatal",
+        }
+    }
+}
+
+/// 带分类的失败。任务引擎拿它决定退避还是直接 `failed`；
+/// 阅读器那条链路（`translate`）把它折成一句人话，行为与以前完全一致。
+#[derive(Debug, Clone)]
+pub struct TranslateFailure {
+    pub class: FailureClass,
+    /// 给用户看的整句（含「该怎么改」的指引），直接落 `last_error`
+    pub message: String,
+    /// 服务在 `Retry-After` 里报的秒数。只有 429 可能有
+    pub retry_after: Option<u64>,
+}
+
+impl TranslateFailure {
+    fn new(class: FailureClass, message: impl Into<String>) -> Self {
+        TranslateFailure {
+            class,
+            message: message.into(),
+            retry_after: None,
+        }
+    }
+}
+
+impl std::fmt::Display for TranslateFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
 }
 
 /// 缓存里服务身份用的命名空间前缀。
@@ -303,28 +359,19 @@ pub fn translate_cached(
         let batch: Vec<String> = misses.iter().map(|&i| texts[i].clone()).collect();
         let res = translate(cfg, &batch)?;
         batches = res.batches;
+        let pairs: Vec<(String, String)> = misses
+            .iter()
+            .enumerate()
+            .map(|(slot, &idx)| {
+                (
+                    texts[idx].clone(),
+                    res.texts.get(slot).cloned().unwrap_or_default(),
+                )
+            })
+            .collect();
+        let _ = cache_store(conn, cfg, &pairs);
         for (slot, &idx) in misses.iter().enumerate() {
-            let text = res.texts.get(slot).cloned().unwrap_or_default();
-            if !text.trim().is_empty() {
-                let _ = conn.execute(
-                    "INSERT INTO translation_cache
-                       (src_hash, src_lang, tgt_lang, provider, prompt_version,
-                        kind, mode, target, created_at)
-                     VALUES (?1, '', ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                     ON CONFLICT DO UPDATE SET target = excluded.target, created_at = excluded.created_at",
-                    rusqlite::params![
-                        hash_text(&texts[idx]),
-                        cfg.target,
-                        provider,
-                        PROMPT_VERSION,
-                        kind,
-                        mode,
-                        text,
-                        now_secs()
-                    ],
-                );
-            }
-            out[idx] = Some(text);
+            out[idx] = Some(res.texts.get(slot).cloned().unwrap_or_default());
         }
     }
 
@@ -332,6 +379,48 @@ pub fn translate_cached(
         texts: out.into_iter().map(|t| t.unwrap_or_default()).collect(),
         batches,
     })
+}
+
+/// 尽力写缓存，返回写进去的条数。
+///
+/// **调用方应当在事务外调它**（设计 6.4）：缓存是加速层，它失败不该让任务卡住；
+/// 反过来「缓存写成功但批次没提交」也可以接受——下一轮任务会再写一次。
+/// 所以这里对每一行的失败都只忽略，不往上冒错。
+pub fn cache_store(
+    conn: &rusqlite::Connection,
+    cfg: &TranslateConfig,
+    pairs: &[(String, String)],
+) -> usize {
+    let provider = cache_provider(&cfg.endpoint);
+    let kind = cfg.kind.as_str();
+    let mode = cfg.mode.as_str();
+    let mut written = 0;
+    for (src, dst) in pairs {
+        if dst.trim().is_empty() {
+            continue;
+        }
+        let ok = conn.execute(
+            "INSERT INTO translation_cache
+               (src_hash, src_lang, tgt_lang, provider, prompt_version,
+                kind, mode, target, created_at)
+             VALUES (?1, '', ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT DO UPDATE SET target = excluded.target, created_at = excluded.created_at",
+            rusqlite::params![
+                hash_text(src),
+                cfg.target,
+                provider,
+                PROMPT_VERSION,
+                kind,
+                mode,
+                dst,
+                now_secs()
+            ],
+        );
+        if ok.is_ok() {
+            written += 1;
+        }
+    }
+    written
 }
 
 fn now_secs() -> i64 {
@@ -342,6 +431,17 @@ fn now_secs() -> i64 {
 }
 
 pub fn translate(cfg: &TranslateConfig, texts: &[String]) -> Result<TranslateOutcome> {
+    translate_strict(cfg, texts).map_err(|f| AppError::Other(f.message))
+}
+
+/// 与 [`translate`] 同一条链路，但**保留失败分类**给任务引擎用。
+///
+/// 分成两个入口而不是给 `AppError` 加分类字段：`AppError` 是整个应用共用的错误类型，
+/// 为一个模块加一个只有它认识的变体，会让所有 `match` 的地方多一条不该处理的臂。
+pub fn translate_strict(
+    cfg: &TranslateConfig,
+    texts: &[String],
+) -> std::result::Result<TranslateOutcome, TranslateFailure> {
     if texts.is_empty() {
         return Ok(TranslateOutcome {
             texts: Vec::new(),
@@ -349,8 +449,9 @@ pub fn translate(cfg: &TranslateConfig, texts: &[String]) -> Result<TranslateOut
         });
     }
     if cfg.endpoint.trim().is_empty() {
-        return Err(AppError::Other(
-            "没有配置翻译服务：请在设置里填本地推理服务的地址".into(),
+        return Err(TranslateFailure::new(
+            FailureClass::Fatal,
+            "没有配置翻译服务：请在设置里填本地推理服务的地址",
         ));
     }
 
@@ -360,7 +461,7 @@ pub fn translate(cfg: &TranslateConfig, texts: &[String]) -> Result<TranslateOut
     for chunk in texts.chunks(CHUNK) {
         batches += 1;
         let prompt = build_prompt(chunk, &cfg.target, cfg.kind, cfg.mode);
-        let raw = post(cfg, &prompt)?;
+        let raw = post_classified(cfg, &prompt)?;
         let mut lines = parse_lines(&raw, chunk.len());
         // 数量对不上时按「缺的留空」，前端会退回原文——宁可不译，不要错位
         lines.resize(chunk.len(), String::new());
@@ -420,7 +521,43 @@ fn build_prompt(texts: &[String], target: &str, kind: Kind, mode: Mode) -> Strin
     )
 }
 
-fn post(cfg: &TranslateConfig, prompt: &str) -> Result<String> {
+/// HTTP 状态码 → （分类，给用户的一句话）。
+///
+/// 408 单列 `Retryable`：它和「连不上」是同一类事（对面没在等我们了），
+/// 但提示要不一样，否则用户会照着 401 的指引去翻 Key。
+fn classify_status(status: u16) -> (FailureClass, &'static str) {
+    match status {
+        429 => (
+            FailureClass::RateLimited,
+            "请求太频繁被限流，稍等一下再试。",
+        ),
+        401 | 403 => (
+            FailureClass::Fatal,
+            "API Key 不正确，或这个服务需要 Key 而设置里留空。",
+        ),
+        404 => (
+            FailureClass::Fatal,
+            "路径或模型名不对。地址要写到 /v1/chat/completions，Ollama 的模型名必须是真实名字。",
+        ),
+        408 => (
+            FailureClass::Retryable,
+            "服务端等请求超时了，可以再试一次。",
+        ),
+        500..=599 => (
+            FailureClass::Retryable,
+            "服务端出错了，看看推理服务的窗口里有没有报错。",
+        ),
+        // 其余 4xx（400 参数不对、413 太长、422 语义错）：同一个请求重发还是同一个结果
+        _ => (FailureClass::Fatal, "地址或参数可能填错了。"),
+    }
+}
+
+/// 发一次请求并**分类失败**。任务引擎靠这里的分类决定退避还是直接 `failed`，
+/// 阅读器那条链路则把分类折成一句人话（`translate` → `AppError`）。
+fn post_classified(
+    cfg: &TranslateConfig,
+    prompt: &str,
+) -> std::result::Result<String, TranslateFailure> {
     let body = json!({
         "model": if cfg.model.trim().is_empty() { "local" } else { cfg.model.trim() },
         "messages": [{ "role": "user", "content": prompt }],
@@ -431,13 +568,15 @@ fn post(cfg: &TranslateConfig, prompt: &str) -> Result<String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(90))
         .build()
-        .map_err(|e| AppError::Other(format!("HTTP 初始化失败：{e}")))?;
+        .map_err(|e| TranslateFailure::new(FailureClass::Fatal, format!("HTTP 初始化失败：{e}")))?;
 
     // 不开 reqwest 的 `json` 特性（会多拉一套编解码），自己序列化 + 自声明 Content-Type
     let mut req = client
         .post(cfg.endpoint.trim())
         .header("Content-Type", "application/json; charset=utf-8")
-        .body(serde_json::to_vec(&body)?);
+        .body(serde_json::to_vec(&body).map_err(|e| {
+            TranslateFailure::new(FailureClass::Fatal, format!("请求体序列化失败：{e}"))
+        })?);
     if !cfg.api_key.trim().is_empty() {
         req = req.bearer_auth(cfg.api_key.trim());
     }
@@ -447,43 +586,57 @@ fn post(cfg: &TranslateConfig, prompt: &str) -> Result<String> {
      *
      * 用户里有相当一部分不知道「端点」是什么，`error sending request` 对他们等于没说。
      * 这里按「最可能的原因 + 该去改什么」来分类，宁可啰嗦一句也不要让人卡在黑盒里。
+     *
+     * 分类那一侧只看「发生了什么」：连不上、超时、5xx 都是过一会儿可能就好的，
+     * 401/404 是配置错了——它们的重试策略完全不同，混在一起会让用户对着一个
+     * 填错的地址等三次退避。
      */
     let resp = req.send().map_err(|e| {
         if e.is_timeout() {
-            AppError::Other(format!(
-                "翻译服务 90 秒没有响应（{}）。模型可能在加载大文件，或者服务卡住了。",
-                cfg.endpoint
-            ))
+            TranslateFailure::new(
+                FailureClass::Retryable,
+                format!(
+                    "翻译服务 90 秒没有响应（{}）。模型可能在加载大文件，或者服务卡住了。",
+                    cfg.endpoint
+                ),
+            )
         } else if e.is_connect() {
-            AppError::Other(format!(
-                "{} 上没有服务在运行。\n\
-                 本机使用：先在电脑上启动 koboldcpp / Ollama / LM Studio。\n\
-                 手机上使用：不要填 127.0.0.1（那是手机自己），改填电脑的局域网地址。",
-                cfg.endpoint
-            ))
+            TranslateFailure::new(
+                FailureClass::Retryable,
+                format!(
+                    "{} 上没有服务在运行。\n\
+                     本机使用：先在电脑上启动 koboldcpp / Ollama / LM Studio。\n\
+                     手机上使用：不要填 127.0.0.1（那是手机自己），改填电脑的局域网地址。",
+                    cfg.endpoint
+                ),
+            )
         } else {
-            AppError::Other(format!("请求翻译服务失败：{e}"))
+            TranslateFailure::new(FailureClass::Retryable, format!("请求翻译服务失败：{e}"))
         }
     })?;
 
     let status = resp.status().as_u16();
     if !resp.status().is_success() {
         // 404 基本都是「地址填了根路径 / 模型名不对」，401 是 Key 的问题
-        let hint = match status {
-            401 | 403 => "API Key 不正确，或这个服务需要 Key 而设置里留空。",
-            404 => "路径或模型名不对。地址要写到 /v1/chat/completions，Ollama 的模型名必须是真实名字。",
-            429 => "请求太频繁被限流，稍等一下再试。",
-            500..=599 => "服务端出错了，看看推理服务的窗口里有没有报错。",
-            _ => "地址可能填错了。",
-        };
-        return Err(AppError::Other(format!("翻译服务返回 {status}。{hint}")));
+        let (class, hint) = classify_status(status);
+        let mut failure = TranslateFailure::new(class, format!("翻译服务返回 {status}。{hint}"));
+        if class == FailureClass::RateLimited {
+            failure.retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok());
+        }
+        return Err(failure);
     }
 
-    let body = resp
-        .text()
-        .map_err(|e| AppError::Other(format!("读取响应失败：{e}")))?;
-    let v: Value = serde_json::from_str(&body)
-        .map_err(|e| AppError::Other(format!("翻译服务返回的不是 JSON：{e}")))?;
+    let body = resp.text().map_err(|e| {
+        // 响应头已经回来了、正文读到一半断了：连接层的问题，重试有意义
+        TranslateFailure::new(FailureClass::Retryable, format!("读取响应失败：{e}"))
+    })?;
+    let v: Value = serde_json::from_str(&body).map_err(|e| {
+        TranslateFailure::new(FailureClass::Fatal, format!("翻译服务返回的不是 JSON：{e}"))
+    })?;
 
     // OpenAI 兼容：choices[0].message.content；少数实现把 content 拆成数组
     let content = v
@@ -504,7 +657,10 @@ fn post(cfg: &TranslateConfig, prompt: &str) -> Result<String> {
                 .and_then(|c| c.as_str())
                 .map(|s| s.to_string())
         })
-        .ok_or_else(|| AppError::Other("翻译服务的返回里没有文本".into()))?;
+        .ok_or_else(|| {
+            // 返回结构不对：换多少次都是同一个结构，重试没有意义
+            TranslateFailure::new(FailureClass::Fatal, "翻译服务的返回里没有文本")
+        })?;
 
     Ok(content)
 }

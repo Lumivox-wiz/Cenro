@@ -23,6 +23,7 @@ mod db;
 mod error;
 mod models;
 mod jobs;
+mod jobs_worker;
 mod ocr;
 mod rtf;
 mod search;
@@ -34,7 +35,7 @@ mod util;
 mod secrets;
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::Manager;
 
 /// 单个缓存目录的容量上限。超过后按最近使用时间裁剪到 80%。
@@ -48,8 +49,11 @@ pub struct CachedText {
 
 /// 全局状态：单个 SQLite 连接 + 封面缓存目录 + 文本缓存。
 /// 阅读器是单窗口应用，单连接加互斥足够；将来多窗口再换连接池。
+///
+/// `Arc` 不是多余的一层：翻译任务的 worker 线程也要这把连接，而它必须活过
+/// `setup()`。所有命令里的 `state.db.lock()` 通过 `Deref` 照旧可用。
 pub struct AppState {
-    pub db: Mutex<rusqlite::Connection>,
+    pub db: Arc<Mutex<rusqlite::Connection>>,
     pub cover_dir: PathBuf,
     pub text_cache: Mutex<Option<CachedText>>,
     /// CBZ 按需解压的落盘目录
@@ -69,9 +73,9 @@ pub struct AppState {
     /// privacy.json 的内存副本。`unlocked()` 会被每次翻页调用，
     /// 在那里读一遍文件太亏，所以启动时读一次、写的时候同步更新。
     pub privacy_config: Mutex<privacy::PrivacyConfig>,
-    /// 翻译任务的运行时状态：生命周期锁（谁在用哪个任务）+ worker 健康。
-    /// 两者都只在内存里——进程一死就该消失，残留的 `running` 由启动恢复兜住。
-    pub jobs: jobs::JobRuntime,
+    /// 翻译任务的运行时状态：生命周期锁（谁在用哪个任务）+ worker 健康 + 控制块。
+    /// 三者都只在内存里——进程一死就该消失，残留的 `running` 由启动恢复兜住。
+    pub jobs: Arc<jobs::JobRuntime>,
 }
 
 impl AppState {
@@ -237,6 +241,24 @@ pub fn run() {
             db::init(&conn)?;
 
             /*
+             * 翻译任务的启动恢复必须**排在 worker 线程之前**，也排在前端挂载之前。
+             *
+             * 反过来的话，前端会先看到一个僵尸 `running`（用户以为任务还在跑），
+             * 而 worker 可能在恢复之前就捞起一条本该被清掉的墓碑、白烧一次请求。
+             */
+            match jobs::recover_after_restart(&conn) {
+                Ok(r) if r != jobs::RecoveryReport::default() => logging::info(
+                    "translate",
+                    format!(
+                        "任务恢复：清墓碑 {}，批次回待办 {}，次数用尽 {}，任务回队列 {}",
+                        r.tombstones, r.requeued, r.exhausted, r.jobs
+                    ),
+                ),
+                Ok(_) => {}
+                Err(e) => logging::failure("translate", "任务恢复失败，本次启动不跑翻译", &e),
+            }
+
+            /*
              * 目录改名之后，库里存的绝对路径还指着旧目录（`inbox/` 里的副本、
              * 随包说明、封面缩略图），表现是书架整片「文件已丢失」。
              * 这里把前缀换掉，一次 UPDATE，平时一条都不会命中。
@@ -297,20 +319,43 @@ pub fn run() {
             let backup_dir = data_dir.join("backups");
             std::fs::create_dir_all(&backup_dir)?;
 
+            // 连接与运行时都要交给 worker 一份，所以先用 Arc 包一层
+            let db = std::sync::Arc::new(Mutex::new(conn));
+            let runtime = std::sync::Arc::new(jobs::JobRuntime::new());
+
             app.manage(AppState {
-                db: Mutex::new(conn),
+                db: std::sync::Arc::clone(&db),
                 cover_dir,
                 text_cache: Mutex::new(None),
                 comic_cache,
                 epub_cache,
-                data_dir,
+                data_dir: data_dir.clone(),
                 backup_dir,
                 startup_book: Mutex::new(None),
                 ocr: ocr::Ocr::new(),
                 privacy: Mutex::new(privacy::Session::default()),
                 privacy_config: Mutex::new(privacy_config),
-                jobs: jobs::JobRuntime::new(),
+                jobs: std::sync::Arc::clone(&runtime),
             });
+
+            /*
+             * 翻译执行器：单线程，进程内唯一。
+             *
+             * 起不来不算致命——翻译面板会显示「没有在跑」，阅读本身完全不受影响。
+             * 但如果它悄悄死了而界面还显示「翻译中」，用户会等一晚上。
+             */
+            let sink: std::sync::Arc<dyn jobs_worker::EventSink> =
+                std::sync::Arc::new(app.handle().clone());
+            let worker = std::sync::Arc::new(jobs_worker::JobWorker::new(
+                db,
+                runtime,
+                sink,
+                data_dir,
+            ));
+            match jobs_worker::JobWorker::spawn(worker) {
+                Ok(_) => logging::info("translate", "翻译执行器已启动"),
+                Err(e) => logging::failure("translate", "翻译执行器起不来", &e),
+            }
 
             // 双击打开：argv 里带了一个书文件就先收进书库，前端挂载后会取走这本书的 id
             if let Some(path) = startup::book_arg() {

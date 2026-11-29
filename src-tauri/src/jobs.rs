@@ -2,7 +2,8 @@
 //!
 //! P1.2.1 落了建表语句（在 `db::SCHEMA` 里）与**配置身份**（[`config_hash`]）。
 //! P1.2.2 加**状态机**：六态、四种用户动作的合法起点、批次不变式。
-//! 命令层与生命周期锁是 P1.2.3，worker 是 P1.2.4。
+//! P1.2.3 加生命周期锁与任务 API。P1.2.4 加启动恢复与控制块；
+//! 执行循环本身在 [`crate::jobs_worker`]——数据层不碰网络。
 //!
 //! 为什么配置身份要单独算：任务表的唯一索引里有 `config_hash`，
 //! 目的是「同一本书、同一范围、同一份配置，同时只能有一个活跃任务」。
@@ -14,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{AppError, Result};
-use crate::translate::{endpoint_key, TranslateConfig, PROMPT_VERSION};
+use crate::translate::{endpoint_key, Kind, Mode, TranslateConfig, PROMPT_VERSION};
 
 /// 哈希算法版本。**进入哈希的字段集合变了就换它**（`v1` → `v2`）。
 ///
@@ -129,7 +130,6 @@ impl JobStatus {
     /// 与 `db.rs` 里的 `WHERE status IN ('queued','running','paused')` **必须一致**：
     /// 这里漏一个，同一配置就会多出第二个活跃任务；多一个，用户的第二个目标语言会被挡。
     /// `active_statuses_match_unique_index` 那条测试直接读 `sqlite_master` 对账。
-    #[allow(dead_code)] // P1.2.4 的 worker 用它筛可拾起的任务；现在只有测试在用
     pub fn is_active(self) -> bool {
         matches!(
             self,
@@ -138,7 +138,6 @@ impl JobStatus {
     }
 
     /// 终态：worker 不会再自己动它。注意 `failed` 仍是终态——但它有一个用户出口（重试）。
-    #[allow(dead_code)] // 同上，P1.2.4 用来判断「这一轮是否该收尾」
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
@@ -286,6 +285,11 @@ pub struct NewBatch {
 ///
 /// 校验放在建任务之前，而不是让 worker 跑到一半发现第 7 批是空的：
 /// 那时用户已经等了十几分钟，错误还只能显示成「有一批失败了」。
+///
+/// **一批只能有一次请求**（≤ [`CHUNK`] 行）。`attempts` 记在批次上，一批里塞 60 行
+/// 会变成三次请求共用一份重试计数：失败时说不清是哪一段、退避也按三次算。
+/// 这条不做成「自动拆分」，是因为自动拆分会改变 `total_batches`，
+/// 而 `total_batches` 是建任务时就算定的——让调用方按 20 行一批地切，比分完再合并更清楚。
 pub fn validate_new_batches(batches: &[NewBatch]) -> Result<()> {
     if batches.is_empty() {
         return Err(AppError::Other("这个范围里没有可翻译的文本".to_string()));
@@ -296,6 +300,15 @@ pub fn validate_new_batches(batches: &[NewBatch]) -> Result<()> {
         if items.is_empty() {
             return Err(AppError::Other(format!("第 {} 批是空的", i + 1)));
         }
+        if items.len() > crate::translate::CHUNK {
+            return Err(AppError::Other(format!(
+                "第 {} 批有 {} 行，超过单次请求上限 {}。请按每批 {} 行切开。",
+                i + 1,
+                items.len(),
+                crate::translate::CHUNK,
+                crate::translate::CHUNK
+            )));
+        }
     }
     Ok(())
 }
@@ -305,8 +318,7 @@ pub fn validate_new_batches(batches: &[NewBatch]) -> Result<()> {
 /// 模型最常见的两种坏输出——少一条、多一条——都在这里拦住。少一条会让后面所有行的
 /// 对应关系错位（第 3 段的译文贴到第 4 段上），比整批失败难查得多。
 ///
-/// 调用方是 P1.2.4 的 worker（写回前）。现在只有测试在用。
-#[allow(dead_code)]
+/// 调用方是 worker：写回前用它挡一次「条数对不上」。
 pub fn validate_translated(source_text: &str, translated_text: &str) -> Result<usize> {
     let src = parse_text_array(source_text)
         .map_err(|e| AppError::Other(format!("原文不是 JSON 字符串数组：{e}")))?;
@@ -542,8 +554,7 @@ impl Default for JobLifecycle {
 /// **它只负责移除**。登记必须发生在抢任务的那个临界区里（`UPDATE ... WHERE status='queued'`
 /// 与 `insert` 之间不能松锁），所以构造它之前，调用方应当已经把 id 放进表里了。
 ///
-/// 生产者是 P1.2.4 的 worker；现在只有测试在用它。
-#[allow(dead_code)]
+/// 生产者是 worker 的 `HoldGuard`；测试也用。
 pub struct LeaseGuard {
     owner: std::sync::Arc<JobLifecycle>,
     id: String,
@@ -551,7 +562,6 @@ pub struct LeaseGuard {
 
 impl LeaseGuard {
     /// 前提：`id` 已经在表里（通常是与抢占同一个临界区里插入的）。
-    #[allow(dead_code)]
     pub fn hold(owner: std::sync::Arc<JobLifecycle>, id: &str) -> Self {
         LeaseGuard {
             owner,
@@ -573,6 +583,65 @@ impl Drop for LeaseGuard {
 pub struct JobRuntime {
     pub lifecycle: std::sync::Arc<JobLifecycle>,
     health: std::sync::Mutex<WorkerStatus>,
+    /// 每个活跃任务一份控制块（暂停 / 取消）。跟着租约一起登记与销毁。
+    controls: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<JobControl>>>,
+    /// worker 的「有事做了」信号。用代数而不是 `bool`：worker 在 wait 之前
+    /// 就收到通知时，代数已经变了，它醒来后不会把「已经发生过的事」再等一遍。
+    signal: std::sync::Mutex<u64>,
+    wake: std::sync::Condvar,
+}
+
+/// 暂停与取消是两件事，所以是两个旗子，不是一个「停」。
+///
+/// 旗子只用来**提前打断等待**（退避的 6 秒、队列空时的轮询）。真正的状态判断
+/// 永远读库——旗子丢了（比如 worker 还没登记、命令已经落了库）也不会漏，
+/// 因为批次边界那次条件 `UPDATE ... WHERE status='running'` 会落空。
+pub struct JobControl {
+    pause: std::sync::atomic::AtomicBool,
+    cancel: std::sync::atomic::AtomicBool,
+}
+
+impl JobControl {
+    pub fn new() -> Self {
+        JobControl {
+            pause: std::sync::atomic::AtomicBool::new(false),
+            cancel: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub fn request_pause(&self) {
+        self.pause.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn request_cancel(&self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn pause_requested(&self) -> bool {
+        self.pause.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn cancel_requested(&self) -> bool {
+        self.cancel.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// 清掉两个旗子。**「继续」必须调它**。
+    ///
+    /// 场景：用户在批次还在飞的时候点暂停（旗子置上，worker 正在等网络），
+    /// 十秒内又点继续。命令层把库改回 `queued`，但 worker 手里那个 `Arc<JobControl>`
+    /// 还是同一份——旗子不清，它一进循环就把刚恢复的任务又停了，
+    /// 用户看到的是「点了继续，一秒后又变回已暂停」。
+    pub fn clear(&self) {
+        self.pause.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.cancel
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Default for JobControl {
+    fn default() -> Self {
+        JobControl::new()
+    }
 }
 
 impl JobRuntime {
@@ -580,6 +649,9 @@ impl JobRuntime {
         JobRuntime {
             lifecycle: std::sync::Arc::new(JobLifecycle::new()),
             health: std::sync::Mutex::new(WorkerStatus::idle()),
+            controls: std::sync::Mutex::new(std::collections::HashMap::new()),
+            signal: std::sync::Mutex::new(0),
+            wake: std::sync::Condvar::new(),
         }
     }
 
@@ -590,12 +662,90 @@ impl JobRuntime {
             .unwrap_or_else(|e| e.into_inner().clone())
     }
 
-    /// P1.2.4 的 worker 用它上报自己的状态。现在只有测试会调。
     pub fn set_status(&self, status: WorkerStatus) {
         match self.health.lock() {
             Ok(mut s) => *s = status,
             Err(e) => *e.into_inner() = status,
         }
+    }
+
+    /// 登记控制块。**必须与「抢到任务」在同一个生命周期临界区里**，
+    /// 否则用户在这两步之间点暂停，旗子会落进一个还不存在的控制块。
+    pub fn install_control(&self, id: &str, control: std::sync::Arc<JobControl>) {
+        match self.controls.lock() {
+            Ok(mut m) => {
+                m.insert(id.to_string(), control);
+            }
+            Err(e) => {
+                e.into_inner().insert(id.to_string(), control);
+            }
+        }
+    }
+
+    pub fn control_of(&self, id: &str) -> Option<std::sync::Arc<JobControl>> {
+        match self.controls.lock() {
+            Ok(m) => m.get(id).cloned(),
+            Err(e) => e.into_inner().get(id).cloned(),
+        }
+    }
+
+    pub fn drop_control(&self, id: &str) {
+        match self.controls.lock() {
+            Ok(mut m) => {
+                m.remove(id);
+            }
+            Err(e) => {
+                e.into_inner().remove(id);
+            }
+        }
+    }
+
+    /// 叫醒 worker（新建任务、点继续、点重试之后）。
+    pub fn notify(&self) {
+        match self.signal.lock() {
+            Ok(mut g) => {
+                *g = g.wrapping_add(1);
+            }
+            Err(e) => {
+                let mut g = e.into_inner();
+                *g = g.wrapping_add(1);
+            }
+        }
+        self.wake.notify_all();
+    }
+
+    /// 当前的信号代数。**取它必须在「检查有没有活」之前**，见 [`JobRuntime::wait_since`]。
+    pub fn generation(&self) -> u64 {
+        match self.signal.lock() {
+            Ok(g) => *g,
+            Err(e) => *e.into_inner(),
+        }
+    }
+
+    /// 等到「代数变了」或超时。
+    ///
+    /// 为什么不是「先等、醒了再说」：`notify` 只需要信号量，不看有没有人在等。
+    /// 如果 worker 先查库（没活）→ 用户这时新建任务并 notify → worker 才开始等，
+    /// 这一次通知就丢了，新任务要等满 30 秒轮询才被发现。
+    /// 所以调用方在**查库之前**取 `generation()`，这里先比一次：已经变了就立刻返回。
+    pub fn wait_since(&self, before: u64, dur: std::time::Duration) -> bool {
+        let generation = match self.signal.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if *generation != before {
+            return true;
+        }
+        let (generation, _) = match self.wake.wait_timeout(generation, dur) {
+            Ok(pair) => pair,
+            Err(e) => e.into_inner(),
+        };
+        *generation != before
+    }
+
+    /// 最多等 `dur`。返回 `true` 表示被叫醒过（可能是新任务，也可能是空通知）。
+    pub fn wait_for(&self, dur: std::time::Duration) -> bool {
+        self.wait_since(self.generation(), dur)
     }
 }
 
@@ -881,7 +1031,93 @@ fn find_job(
     Ok(row)
 }
 
-fn summary(conn: &Connection, id: &str) -> Result<JobSummary> {
+/* ---------------- 启动恢复 ---------------- */
+
+/// 启动恢复的账。日志里打一行，出问题时能看出上次是怎么结束的。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct RecoveryReport {
+    /// 上个进程没删干净的墓碑
+    pub tombstones: usize,
+    /// 在途批次里请求次数已用尽的（改判 failed）
+    pub exhausted: usize,
+    /// 在途批次回待办的
+    pub requeued: usize,
+    /// 从 `running` 回到 `queued` 的任务数
+    pub jobs: usize,
+}
+
+/// 进程重启后把「在途」抹平（设计 6.3）。
+///
+/// **必须在 worker 线程创建之前调**：反过来的话，前端会先看到一个僵尸 `running`，
+/// 而且 worker 可能在恢复之前就捞起一条本该被清掉的墓碑。
+///
+/// 顺序不是随手排的：先删墓碑，它们根本没机会进队列；再把「次数已用尽」的批次判失败
+/// （它们已经发过 3 次请求，不能再回待办），剩下的回待办；最后任务回 `queued`。
+///
+/// 一句话说清代价：**在途那一批会重发一次**。重复一次翻译可以接受，
+/// 假装成功、丢一批结果不可接受。
+pub fn recover_after_restart(conn: &Connection) -> Result<RecoveryReport> {
+    let now = now_secs();
+    let tx = conn.unchecked_transaction()?;
+
+    let tombstones = tx.execute(
+        "DELETE FROM translation_jobs WHERE deleted_at IS NOT NULL",
+        [],
+    )?;
+    let exhausted = tx.execute(
+        "UPDATE translation_job_batches
+            SET status = 'failed', error_class = COALESCE(error_class, 'retryable'),
+                last_error = '进程中断，请求次数已用尽', updated_at = ?1
+          WHERE status = 'running' AND attempts >= 3",
+        params![now],
+    )?;
+    let requeued = tx.execute(
+        "UPDATE translation_job_batches SET status = 'pending', updated_at = ?1
+          WHERE status = 'running' AND attempts < 3",
+        params![now],
+    )?;
+    let jobs = tx.execute(
+        "UPDATE translation_jobs SET status = 'queued', updated_at = ?1
+          WHERE status = 'running' AND deleted_at IS NULL",
+        params![now],
+    )?;
+
+    tx.commit()?;
+    Ok(RecoveryReport {
+        tombstones,
+        exhausted,
+        requeued,
+        jobs,
+    })
+}
+
+/// 从 `config_json` 还原发请求要用的配置，并从系统凭据补上 Key。
+///
+/// Key 不在快照里（设计 4.1），所以只能在这里补：任务跑了两个小时，用户中途改了 Key，
+/// 后续批次用的是新 Key——这是想要的，旧 Key 失效时任务不该卡死。
+pub fn config_of(
+    conn: &Connection,
+    id: &str,
+    data_dir: &std::path::Path,
+) -> Result<TranslateConfig> {
+    let raw: String = conn.query_row(
+        "SELECT config_json FROM translation_jobs WHERE id = ?1",
+        params![id],
+        |r| r.get(0),
+    )?;
+    let snapshot: ConfigSnapshot = serde_json::from_str(&raw)
+        .map_err(|e| AppError::Other(format!("任务的配置快照坏了：{e}")))?;
+    Ok(TranslateConfig {
+        endpoint: snapshot.endpoint,
+        model: snapshot.model,
+        target: snapshot.target,
+        api_key: crate::secrets::get(data_dir).unwrap_or_default(),
+        kind: snapshot.kind,
+        mode: snapshot.mode,
+    })
+}
+
+pub(crate) fn summary(conn: &Connection, id: &str) -> Result<JobSummary> {
     let row = conn
         .query_row(
             "SELECT j.id, j.book_id, j.task_type, j.status, j.scope_key, j.total_batches,
@@ -935,13 +1171,13 @@ fn summary(conn: &Connection, id: &str) -> Result<JobSummary> {
 
 /// 落进 `config_json` 的快照：**没有 `api_key`**。
 /// 配置快照是为了「任务跑到一半用户改了设置也照旧」，不是为了备份凭据。
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct ConfigSnapshot {
     endpoint: String,
     model: String,
     target: String,
-    kind: &'static str,
-    mode: &'static str,
+    kind: Kind,
+    mode: Mode,
 }
 
 impl From<&TranslateConfig> for ConfigSnapshot {
@@ -950,8 +1186,8 @@ impl From<&TranslateConfig> for ConfigSnapshot {
             endpoint: cfg.endpoint.trim().to_string(),
             model: normalize_model(&cfg.model),
             target: normalize_target(&cfg.target),
-            kind: cfg.kind.as_str(),
-            mode: cfg.mode.as_str(),
+            kind: cfg.kind,
+            mode: cfg.mode,
         }
     }
 }
@@ -1894,5 +2130,122 @@ mod tests {
             })
             .unwrap();
         assert_eq!((jobs, batches), (0, 0));
+    }
+
+    /* ---------------- 信号（P1.2.4） ---------------- */
+
+    /// 「查完没活 → 用户新建任务 → worker 才开始等」这条时间线上通知不能丢。
+    /// 丢了的表现是新任务要等满一个 30 秒的轮询周期，用户以为点了没反应。
+    #[test]
+    fn a_notification_arriving_before_the_wait_is_not_lost() {
+        let rt = JobRuntime::new();
+        let generation = rt.generation();
+        rt.notify();
+
+        let start = std::time::Instant::now();
+        assert!(rt.wait_since(generation, std::time::Duration::from_secs(5)));
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_notification_arriving_during_the_wait_wakes_it_up() {
+        let rt = std::sync::Arc::new(JobRuntime::new());
+        let generation = rt.generation();
+        let waker = std::sync::Arc::clone(&rt);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            waker.notify();
+        });
+
+        let start = std::time::Instant::now();
+        assert!(rt.wait_since(generation, std::time::Duration::from_secs(5)));
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        handle.join().unwrap();
+    }
+
+    /* ---------------- 启动恢复（P1.2.4） ---------------- */
+
+    fn seed_batch(conn: &Connection, job: &str, seq: i64, status: &str, attempts: i64) {
+        conn.execute(
+            "INSERT INTO translation_job_batches
+               (job_id, seq, status, source_hash, source_text, attempts, updated_at)
+             VALUES (?1, ?2, ?3, 'h', '[\"原文\"]', ?4, 0)",
+            params![job, seq, status, attempts],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn recovery_requeues_interrupted_jobs_and_clears_tombstones() {
+        let conn = conn_with_book("b1");
+        add_job(&conn, "j1", "b1", JobStatus::Running, "h1");
+        seed_batch(&conn, "j1", 0, "completed", 1);
+        seed_batch(&conn, "j1", 1, "running", 1);
+        seed_batch(&conn, "j1", 2, "running", 3);
+
+        // 上个进程留下的墓碑
+        add_job(&conn, "j2", "b1", JobStatus::Running, "h2");
+        conn.execute(
+            "UPDATE translation_jobs SET deleted_at = 1 WHERE id = 'j2'",
+            [],
+        )
+        .unwrap();
+        // 暂停的任务不该被恢复叫醒
+        add_job(&conn, "j3", "b1", JobStatus::Paused, "h3");
+
+        let report = recover_after_restart(&conn).unwrap();
+        assert_eq!(report.tombstones, 1);
+        assert_eq!(report.requeued, 1);
+        assert_eq!(report.exhausted, 1);
+        assert_eq!(report.jobs, 1);
+
+        assert_eq!(read_status(&conn, "j1").unwrap(), JobStatus::Queued);
+        // 次数没用完 → 回待办，重发一次
+        let st: String = conn
+            .query_row(
+                "SELECT status FROM translation_job_batches WHERE job_id='j1' AND seq=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(st, "pending");
+        // 次数用尽 → 判失败，不能再发第 4 次
+        let (st, class): (String, String) = conn
+            .query_row(
+                "SELECT status, error_class FROM translation_job_batches
+                  WHERE job_id='j1' AND seq=2",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((st.as_str(), class.as_str()), ("failed", "retryable"));
+
+        assert!(read_status(&conn, "j2").is_err(), "墓碑应当被清掉");
+        assert_eq!(read_status(&conn, "j3").unwrap(), JobStatus::Paused);
+    }
+
+    #[test]
+    fn recovery_is_idempotent() {
+        let conn = conn_with_book("b1");
+        add_job(&conn, "j1", "b1", JobStatus::Running, "h1");
+        seed_batch(&conn, "j1", 0, "running", 1);
+        recover_after_restart(&conn).unwrap();
+        let second = recover_after_restart(&conn).unwrap();
+        assert_eq!(second, RecoveryReport::default(), "第二遍什么也不该动");
+    }
+
+    #[test]
+    fn a_batch_over_the_request_limit_is_rejected_at_creation() {
+        // 一批一次请求是重试计数成立的前提：21 行会被拆成两次请求，共用一份 attempts
+        let items: Vec<String> = (0..crate::translate::CHUNK + 1)
+            .map(|i| format!("第{i}段"))
+            .collect();
+        let batch = NewBatch {
+            chapter_ref: None,
+            block_index: None,
+            source_text: serde_json::to_string(&items).unwrap(),
+        };
+        let err = validate_new_batches(&[batch]).unwrap_err().to_string();
+        assert!(err.contains("超过单次请求上限"), "实际错误：{err}");
     }
 }
