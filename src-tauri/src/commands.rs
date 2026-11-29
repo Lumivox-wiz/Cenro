@@ -537,6 +537,9 @@ pub struct RemoveReport {
     /// 移除时顺带删掉了**应用自己复制进来的副本**（不是用户的原文件）。
     /// 前端据此不给「撤销」——文件都没了，恢复出来只会是一条「已丢失」的记录。
     pub removed_copy: bool,
+    /// 这本书还有翻译任务正被 worker 使用，本次**什么都没动**（文件没进回收站、记录还在）。
+    /// 非空时前端应提示「任务正在收尾」，等收到 `deleted` 事件后自动重试一次。
+    pub cancelling_jobs: Vec<String>,
 }
 
 /// 从书架移除一本书。
@@ -555,6 +558,31 @@ pub fn remove_book(
     id: String,
     delete_file: bool,
 ) -> Result<RemoveReport> {
+    /*
+     * 翻译任务的闸门，放在**动文件之前**。
+     *
+     * 顺序很重要：如果先移文件、再发现任务删不掉，用户会得到「文件进回收站了、
+     * 这本书还在书架上、翻译还在跑」——比直接说「稍后再试」糟得多。
+     *
+     * 整个函数期间持有生命周期锁（含下面的移文件）。这本是低频操作、耗时几十到几百毫秒，
+     * 换的是「检查与删除之间没人能抢任务」这个确定性。锁里没有网络，也不做长循环。
+     */
+    let leases = state.jobs.lifecycle.lock();
+    {
+        let conn = lock_conn(&state)?;
+        let busy = crate::jobs::leased_jobs_of_book(&conn, &leases, &id)?;
+        if !busy.is_empty() {
+            // 置墓碑 = 请 worker 在批次边界收工。这里不删书、不动文件。
+            crate::jobs::mark_deleting(&conn, &busy)?;
+            return Ok(RemoveReport {
+                file_trashed: false,
+                pending: false,
+                removed_copy: false,
+                cancelling_jobs: busy,
+            });
+        }
+    }
+
     let book = visible_book(&state, &id)?;
     let path = Path::new(&book.path);
     let mut removed_copy = false;
@@ -595,6 +623,7 @@ pub fn remove_book(
                 file_trashed: true,
                 pending: true,
                 removed_copy: false,
+                cancelling_jobs: Vec::new(),
             });
         }
         return Err(e);
@@ -609,6 +638,7 @@ pub fn remove_book(
         file_trashed: delete_file,
         pending: false,
         removed_copy,
+        cancelling_jobs: Vec::new(),
     })
 }
 
@@ -1823,6 +1853,85 @@ pub fn take_startup_book(state: State<'_, AppState>) -> Option<String> {
     }
 
     None
+}
+
+// ---------------- 翻译任务 ----------------
+
+/*
+ * 这一层的职责只有三件：拿锁、调 `jobs::`、把结果交给前端。
+ * 状态规则、幂等、墓碑、删书闸门的判定全在 `jobs.rs` 里——命令层写一遍规则，
+ * 单测就得对着 Tauri 的 State 造一遍夹具，那是给自己找麻烦。
+ *
+ * 锁序：**lifecycle → db**。下面所有命令都先拿生命周期锁再锁数据库，反过来会死锁。
+ */
+
+#[tauri::command]
+pub fn create_translation_job(
+    state: State<'_, AppState>,
+    input: crate::jobs::CreateInput,
+) -> Result<crate::jobs::CreateOutcome> {
+    let leases = state.jobs.lifecycle.lock();
+    let conn = lock_conn(&state)?;
+    crate::jobs::create(&conn, &leases, input)
+}
+
+#[tauri::command]
+pub fn get_translation_job(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<crate::jobs::JobDetail> {
+    let conn = lock_conn(&state)?;
+    crate::jobs::get(&conn, &id)
+}
+
+#[tauri::command]
+pub fn list_translation_jobs(
+    state: State<'_, AppState>,
+    book_id: Option<String>,
+) -> Result<Vec<crate::jobs::JobSummary>> {
+    let conn = lock_conn(&state)?;
+    crate::jobs::list(&conn, book_id.as_deref())
+}
+
+/// 暂停 / 继续 / 取消 / 重试共用一条命令，靠 `action` 区分。
+///
+/// 拆成四条也行，但它们做的事一模一样（按状态机改一个状态、回一份概览），
+/// 拆开只会让「允许的起始状态」这份规则多出四个入口去维护。
+#[tauri::command]
+pub fn act_on_translation_job(
+    state: State<'_, AppState>,
+    id: String,
+    action: String,
+) -> Result<crate::jobs::JobSummary> {
+    let action = match action.as_str() {
+        "pause" => crate::jobs::JobAction::Pause,
+        "resume" => crate::jobs::JobAction::Resume,
+        "cancel" => crate::jobs::JobAction::Cancel,
+        "retry" => crate::jobs::JobAction::Retry,
+        other => return Err(AppError::Other(format!("不认识的任务操作：{other}"))),
+    };
+    let conn = lock_conn(&state)?;
+    if action == crate::jobs::JobAction::Retry {
+        return crate::jobs::retry(&conn, &id);
+    }
+    crate::jobs::simple_action(&conn, &id, action)
+}
+
+#[tauri::command]
+pub fn delete_translation_job(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<crate::jobs::DeleteOutcome> {
+    let leases = state.jobs.lifecycle.lock();
+    let conn = lock_conn(&state)?;
+    crate::jobs::delete(&conn, &leases, &id)
+}
+
+/// worker 健康状态。P1.2.4 之前恒为 idle——但接口先通，
+/// 前端不用等 worker 落地才接线。
+#[tauri::command]
+pub fn get_translation_worker_status(state: State<'_, AppState>) -> crate::jobs::WorkerStatus {
+    state.jobs.status()
 }
 
 // ---------------- 应用生命周期 ----------------

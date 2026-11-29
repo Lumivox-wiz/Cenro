@@ -9,11 +9,6 @@
 //! 这里算错的两个方向都有代价——算宽了，用户换目标语言会被无理由挡住；
 //! 算窄了，同一章被翻两遍、结果两份。
 
-// P1.2.1/P1.2.2 只落结构与规则，消费者（命令层 P1.2.3、worker P1.2.4）还没接上来，
-// 所以这一模块在生产构建里暂时是「死代码」。**P1.2.3 接上 `create` 时删掉这行**，
-// 让 dead_code 恢复成真实信号——它挡住过不少「以为在用、其实没人调」的函数。
-#![allow(dead_code)]
-
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -134,6 +129,7 @@ impl JobStatus {
     /// 与 `db.rs` 里的 `WHERE status IN ('queued','running','paused')` **必须一致**：
     /// 这里漏一个，同一配置就会多出第二个活跃任务；多一个，用户的第二个目标语言会被挡。
     /// `active_statuses_match_unique_index` 那条测试直接读 `sqlite_master` 对账。
+    #[allow(dead_code)] // P1.2.4 的 worker 用它筛可拾起的任务；现在只有测试在用
     pub fn is_active(self) -> bool {
         matches!(
             self,
@@ -141,7 +137,8 @@ impl JobStatus {
         )
     }
 
-    /// 终态：不会再自己动，也不接受任何动作（重来就是新建任务）。
+    /// 终态：worker 不会再自己动它。注意 `failed` 仍是终态——但它有一个用户出口（重试）。
+    #[allow(dead_code)] // 同上，P1.2.4 用来判断「这一轮是否该收尾」
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
@@ -272,26 +269,29 @@ fn now_secs() -> i64 {
 
 /// 创建任务时的一批原文。`seq` 不在这里——它等于数组下标，
 /// 让调用方自己编序号，早晚会编出重号或空号。
-#[derive(Debug, Clone)]
-pub struct NewBatch<'a> {
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewBatch {
     /// 'href:...' 或 'txt:12000-18400'，导出时定位用
-    pub chapter_ref: Option<&'a str>,
+    #[serde(default)]
+    pub chapter_ref: Option<String>,
     /// 该批在本章内的起始块序号
+    #[serde(default)]
     pub block_index: Option<i64>,
     /// 整批原文，JSON 字符串数组（与请求体同形）
-    pub source_text: &'a str,
+    pub source_text: String,
 }
 
 /// 创建前的校验。`total_batches` 就是 `batches.len()`，所以「空任务」在这里被拒。
 ///
 /// 校验放在建任务之前，而不是让 worker 跑到一半发现第 7 批是空的：
 /// 那时用户已经等了十几分钟，错误还只能显示成「有一批失败了」。
-pub fn validate_new_batches(batches: &[NewBatch<'_>]) -> Result<()> {
+pub fn validate_new_batches(batches: &[NewBatch]) -> Result<()> {
     if batches.is_empty() {
         return Err(AppError::Other("这个范围里没有可翻译的文本".to_string()));
     }
     for (i, batch) in batches.iter().enumerate() {
-        let items = parse_text_array(batch.source_text)
+        let items = parse_text_array(&batch.source_text)
             .map_err(|e| AppError::Other(format!("第 {} 批的原文有问题：{e}", i + 1)))?;
         if items.is_empty() {
             return Err(AppError::Other(format!("第 {} 批是空的", i + 1)));
@@ -304,6 +304,9 @@ pub fn validate_new_batches(batches: &[NewBatch<'_>]) -> Result<()> {
 ///
 /// 模型最常见的两种坏输出——少一条、多一条——都在这里拦住。少一条会让后面所有行的
 /// 对应关系错位（第 3 段的译文贴到第 4 段上），比整批失败难查得多。
+///
+/// 调用方是 P1.2.4 的 worker（写回前）。现在只有测试在用。
+#[allow(dead_code)]
 pub fn validate_translated(source_text: &str, translated_text: &str) -> Result<usize> {
     let src = parse_text_array(source_text)
         .map_err(|e| AppError::Other(format!("原文不是 JSON 字符串数组：{e}")))?;
@@ -326,6 +329,641 @@ fn parse_text_array(raw: &str) -> Result<Vec<String>> {
             serde_json::Value::String(s) => Ok(s),
             other => Err(AppError::Other(format!("数组里混进了非字符串：{other}"))),
         })
+        .collect()
+}
+
+/* ---------------- 任务模型 ---------------- */
+
+/// 任务类型。与 `scope_key` 一起进唯一索引，所以字符串也是身份的一部分。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskType {
+    Novel,
+    Epub,
+    Doc,
+    Pdf,
+    Manga,
+}
+
+impl TaskType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TaskType::Novel => "novel",
+            TaskType::Epub => "epub",
+            TaskType::Doc => "doc",
+            TaskType::Pdf => "pdf",
+            TaskType::Manga => "manga",
+        }
+    }
+}
+
+/// 翻译范围。`key()` 的结果进库，也是唯一索引的一列——
+/// **改格式等于换身份**，旧任务不会再被当成同一个，所以别随手改。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Scope {
+    /// 整本
+    All,
+    /// 章节区间（1 基，闭区间）
+    Chapters { start: i64, end: i64 },
+    /// EPUB 里的单个文档
+    Href { href: String },
+    /// 漫画页区间（0 基）
+    Pages { start: i64, end: i64 },
+}
+
+impl Scope {
+    pub fn key(&self) -> String {
+        match self {
+            Scope::All => "all".to_string(),
+            Scope::Chapters { start, end } => format!("ch:{start}-{end}"),
+            Scope::Href { href } => format!("href:{href}"),
+            Scope::Pages { start, end } => format!("pg:{start}-{end}"),
+        }
+    }
+}
+
+/// 创建任务的入参。
+///
+/// `batches` 是**已经切好**的批次：切分规则（按章、按块、每批多少条）属于每种格式自己，
+/// 放到这里就变成「一个函数猜五种格式」，改一处影响全部。PDF 的文字层抽取仍在前端，
+/// 抽完同样切成批次传进来（设计里叫 `blocks`，这里合并成 `batches` 一层，少一次搬运）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateInput {
+    pub book_id: String,
+    pub task_type: TaskType,
+    pub scope: Scope,
+    pub config: TranslateConfig,
+    pub batches: Vec<NewBatch>,
+}
+
+/// 任务概览。**计数由查询派生**，不是存字段——计数器会在「写库失败但内存里加过一」
+/// 这类路径上漂移，而漂移过的进度条是最难查的 bug。
+#[derive(Debug, Clone, Serialize)]
+pub struct JobSummary {
+    pub id: String,
+    pub book_id: String,
+    pub task_type: String,
+    pub status: JobStatus,
+    pub scope_key: String,
+    pub total: i64,
+    pub completed: i64,
+    pub failed: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    pub last_error: Option<String>,
+    pub error_class: Option<String>,
+}
+
+/// 批次元信息。**不含原文与译文**：一章 1500 条一次传 1.8 MB，
+/// 列表页只需要进度，正文走单独的命令按批取。
+#[derive(Debug, Clone, Serialize)]
+pub struct BatchMeta {
+    pub seq: i64,
+    pub status: String,
+    pub chapter_ref: Option<String>,
+    pub block_index: Option<i64>,
+    pub attempts: i64,
+    pub manual_retries: i64,
+    pub error_class: Option<String>,
+    pub last_error: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct JobDetail {
+    pub job: JobSummary,
+    pub batches: Vec<BatchMeta>,
+}
+
+/// `create` 的结果。三个字段合起来才能说清三种情况：
+///
+/// - 新建：`created = true`
+/// - 命中同配置的既有任务：`created = false, cancelling = false`（幂等，不是错误）
+/// - 上一轮正在收尾，墓碑还占着位置：`created = false, cancelling = true`
+#[derive(Debug, Clone, Serialize)]
+pub struct CreateOutcome {
+    pub job: JobSummary,
+    pub created: bool,
+    pub cancelling: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DeleteOutcome {
+    pub deleted: bool,
+    pub cancelling: bool,
+}
+
+/// worker 健康状态。见设计 5.5：事件是即时通知、不留历史，
+/// 所以还要一个能随时查的内存态，免得前端错过事件后永远以为「还在跑」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkerState {
+    Idle,
+    Running,
+    Halted,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkerStatus {
+    pub state: WorkerState,
+    pub job_id: Option<String>,
+    pub reason: Option<String>,
+    pub message: Option<String>,
+}
+
+impl WorkerStatus {
+    pub fn idle() -> Self {
+        WorkerStatus {
+            state: WorkerState::Idle,
+            job_id: None,
+            reason: None,
+            message: None,
+        }
+    }
+}
+
+impl Default for WorkerStatus {
+    fn default() -> Self {
+        WorkerStatus::idle()
+    }
+}
+
+/* ---------------- 生命周期锁（含租约表） ---------------- */
+
+/// 「谁正在用这个任务」+「此刻有人正在做生命周期操作」，一把锁同时管两件事。
+///
+/// 只锁内存，一条记录都没有落到库里：进程一死租约就该消失，落地反而要处理「过期租约」。
+/// 数据库里留下的 `running` 由启动恢复兜住（设计 6.3）。
+pub struct JobLifecycle {
+    inner: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+}
+
+impl JobLifecycle {
+    pub fn new() -> Self {
+        JobLifecycle {
+            inner: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// 取锁。**锁序恒为 `lifecycle → db`**：拿着它再去锁数据库可以，反过来不行。
+    ///
+    /// 所有下面的 `pub fn xxx(conn, leases, ...)` 都要求调用方已经拿到这把锁并把表传进来，
+    /// 这样「忘记加锁」在类型上就写不出来——比在文档里写一句「记得加锁」可靠。
+    pub fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, std::time::Instant>> {
+        // 中毒说明有线程在持锁时 panic 了。租约表本身不会被写坏（只有 insert/remove），
+        // 所以直接取回内部值继续用，比让整个翻译功能罢工好。
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 便捷查询：有没有 worker 在用它。命令层不走这条（它们已经拿着锁了）。
+    pub fn holds(&self, job_id: &str) -> bool {
+        self.lock().contains_key(job_id)
+    }
+}
+
+impl Default for JobLifecycle {
+    fn default() -> Self {
+        JobLifecycle::new()
+    }
+}
+
+/// 租约凭证，`Drop` 时自动把 id 从表里去掉。
+///
+/// 为什么靠 RAII：任务退出有六条路径（正常结束、暂停、取消、自删、写库失败停机、
+/// 任何 `return Err` 早退），靠「记得在每条路径上释放」迟早漏一条，漏掉的表现是
+/// 「这个任务永远显示正在收尾、删不掉」。
+///
+/// **它只负责移除**。登记必须发生在抢任务的那个临界区里（`UPDATE ... WHERE status='queued'`
+/// 与 `insert` 之间不能松锁），所以构造它之前，调用方应当已经把 id 放进表里了。
+///
+/// 生产者是 P1.2.4 的 worker；现在只有测试在用它。
+#[allow(dead_code)]
+pub struct LeaseGuard {
+    owner: std::sync::Arc<JobLifecycle>,
+    id: String,
+}
+
+impl LeaseGuard {
+    /// 前提：`id` 已经在表里（通常是与抢占同一个临界区里插入的）。
+    #[allow(dead_code)]
+    pub fn hold(owner: std::sync::Arc<JobLifecycle>, id: &str) -> Self {
+        LeaseGuard {
+            owner,
+            id: id.to_string(),
+        }
+    }
+}
+
+impl Drop for LeaseGuard {
+    fn drop(&mut self) {
+        self.owner.lock().remove(&self.id);
+    }
+}
+
+/// 翻译任务的运行时状态：生命周期锁 + worker 健康。
+///
+/// P1.2.4 之前 worker 还不存在，`health` 一直是 `idle`——但查询命令已经能回答
+/// 「现在有没有在跑」，前端不用等 worker 落地才接线。
+pub struct JobRuntime {
+    pub lifecycle: std::sync::Arc<JobLifecycle>,
+    health: std::sync::Mutex<WorkerStatus>,
+}
+
+impl JobRuntime {
+    pub fn new() -> Self {
+        JobRuntime {
+            lifecycle: std::sync::Arc::new(JobLifecycle::new()),
+            health: std::sync::Mutex::new(WorkerStatus::idle()),
+        }
+    }
+
+    pub fn status(&self) -> WorkerStatus {
+        self.health
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
+    /// P1.2.4 的 worker 用它上报自己的状态。现在只有测试会调。
+    pub fn set_status(&self, status: WorkerStatus) {
+        match self.health.lock() {
+            Ok(mut s) => *s = status,
+            Err(e) => *e.into_inner() = status,
+        }
+    }
+}
+
+impl Default for JobRuntime {
+    fn default() -> Self {
+        JobRuntime::new()
+    }
+}
+
+/* ---------------- 存取 ---------------- */
+
+type Leases = std::collections::HashMap<String, std::time::Instant>;
+
+/// `create`：建任务 + 建批次，或命中既有任务。
+///
+/// 三条规则都在这个函数里：
+///
+/// 1. **幂等**：同书 + 同类型 + 同范围 + 同 `config_hash` 已有活跃任务 → 返回它，不报错。
+///    用户连点两次「翻译本章」，期望是「看到那一章在跑」，不是「已经存在」的红字。
+/// 2. **墓碑三分支**：有墓碑且**持租约** → 返回 `cancelling`，不删不建（worker 还在用它）；
+///    有墓碑但没租约 → 删掉再建；没墓碑 → 直接建。
+/// 3. **批次同事务**：任务行与所有批次要么全进、要么全不进。半截任务的表现是
+///    「进度条 0/0、worker 也永远跑不完」。
+pub fn create(conn: &Connection, leases: &Leases, input: CreateInput) -> Result<CreateOutcome> {
+    validate_new_batches(&input.batches)?;
+    ensure_book(conn, &input.book_id)?;
+
+    let config_hash = config_hash(&input.config);
+    let scope_key = input.scope.key();
+    let task_type = input.task_type.as_str();
+
+    if let Some((id, deleted_at)) =
+        find_job(conn, &input.book_id, task_type, &scope_key, &config_hash)?
+    {
+        if deleted_at.is_none() {
+            return Ok(CreateOutcome {
+                job: summary(conn, &id)?,
+                created: false,
+                cancelling: false,
+            });
+        }
+        if leases.contains_key(&id) {
+            // worker 还在网络请求里，行不能动。前端据此提示「上一轮正在收尾」。
+            return Ok(CreateOutcome {
+                job: summary(conn, &id)?,
+                created: false,
+                cancelling: true,
+            });
+        }
+        conn.execute("DELETE FROM translation_jobs WHERE id = ?1", params![id])?;
+    }
+
+    let id = crate::util::new_id();
+    let now = now_secs();
+    let total = input.batches.len() as i64;
+    let snapshot = serde_json::to_string(&ConfigSnapshot::from(&input.config))?;
+
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "INSERT INTO translation_jobs
+           (id, book_id, task_type, status, scope_key, config_hash, config_json,
+            prompt_version, total_batches, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+        params![
+            id,
+            input.book_id,
+            task_type,
+            scope_key,
+            config_hash,
+            snapshot,
+            PROMPT_VERSION,
+            total,
+            now
+        ],
+    )?;
+    for (seq, batch) in input.batches.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO translation_job_batches
+               (job_id, seq, status, chapter_ref, block_index, source_hash, source_text, updated_at)
+             VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6, ?7)",
+            params![
+                id,
+                seq as i64,
+                batch.chapter_ref,
+                batch.block_index,
+                sha16(&batch.source_text),
+                batch.source_text,
+                now
+            ],
+        )?;
+    }
+    tx.commit()?;
+
+    Ok(CreateOutcome {
+        job: summary(conn, &id)?,
+        created: true,
+        cancelling: false,
+    })
+}
+
+pub fn get(conn: &Connection, id: &str) -> Result<JobDetail> {
+    let job = summary(conn, id)?;
+    let mut stmt = conn.prepare(
+        "SELECT seq, status, chapter_ref, block_index, attempts, manual_retries,
+                error_class, last_error, updated_at
+           FROM translation_job_batches WHERE job_id = ?1 ORDER BY seq",
+    )?;
+    let rows = stmt.query_map(params![id], |r| {
+        Ok(BatchMeta {
+            seq: r.get(0)?,
+            status: r.get(1)?,
+            chapter_ref: r.get(2)?,
+            block_index: r.get(3)?,
+            attempts: r.get(4)?,
+            manual_retries: r.get(5)?,
+            error_class: r.get(6)?,
+            last_error: r.get(7)?,
+            updated_at: r.get(8)?,
+        })
+    })?;
+    let mut batches = Vec::new();
+    for row in rows {
+        batches.push(row?);
+    }
+    Ok(JobDetail { job, batches })
+}
+
+/// 任务列表。默认不含墓碑（用户已经点过删除的行）。
+pub fn list(conn: &Connection, book_id: Option<&str>) -> Result<Vec<JobSummary>> {
+    let sql = "SELECT id FROM translation_jobs
+                WHERE deleted_at IS NULL AND (?1 IS NULL OR book_id = ?1)
+                ORDER BY created_at DESC, id DESC";
+    let mut stmt = conn.prepare(sql)?;
+    let ids = stmt.query_map(params![book_id], |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for id in ids {
+        out.push(summary(conn, &id?)?);
+    }
+    Ok(out)
+}
+
+/// 暂停 / 继续 / 取消。三者都只改任务行——批次怎么处置由动作本身决定，
+/// 而这三个动作不需要动批次（暂停、取消都保留现场）。
+pub fn simple_action(conn: &Connection, id: &str, action: JobAction) -> Result<JobSummary> {
+    apply_action(conn, id, action)?;
+    summary(conn, id)
+}
+
+/// 重试：任务状态回 `queued`，`failed` 批次回 `pending`。
+///
+/// **必须同一个事务**。分成两步的话，中间崩一次就得到「任务在排队、批次还是 failed」——
+/// worker 一批都选不中，进度条永远停在原地，而用户会以为点了重试。
+///
+/// `attempts` 清零、`manual_retries + 1`（设计 5.4）：不清零的话，因为 `attempts = 3`
+/// 而失败的批次永远不会被重新选中。
+pub fn retry(conn: &Connection, id: &str) -> Result<JobSummary> {
+    let tx = conn.unchecked_transaction()?;
+    apply_action(&tx, id, JobAction::Retry)?;
+    tx.execute(
+        "UPDATE translation_job_batches
+            SET status = 'pending', attempts = 0, error_class = NULL,
+                manual_retries = manual_retries + 1, updated_at = ?1
+          WHERE job_id = ?2 AND status = 'failed'",
+        params![now_secs(), id],
+    )?;
+    // 任务级的上一次失败原因也清掉：任务已经回队列了，留着会让界面显示
+    // 「排队中 · 上次失败：模型服务连不上」，用户以为它还在失败。
+    tx.execute(
+        "UPDATE translation_jobs SET error_class = NULL, last_error = NULL,
+                finished_at = NULL, updated_at = ?1
+          WHERE id = ?2",
+        params![now_secs(), id],
+    )?;
+    let s = summary(&tx, id)?;
+    tx.commit()?;
+    Ok(s)
+}
+
+/// 删除任务。
+///
+/// **判据是租约，不是 `status`**（设计 5.1.1）：写库失败停机后库里会留着 `running`，
+/// 而租约已经随 `LeaseGuard` 释放。按状态判会把一个死任务当成活的，永远删不掉。
+pub fn delete(conn: &Connection, leases: &Leases, id: &str) -> Result<DeleteOutcome> {
+    // 不存在要报错，而不是「删了 0 行 = 成功」
+    read_status(conn, id)?;
+
+    if !leases.contains_key(id) {
+        conn.execute("DELETE FROM translation_jobs WHERE id = ?1", params![id])?;
+        return Ok(DeleteOutcome {
+            deleted: true,
+            cancelling: false,
+        });
+    }
+
+    conn.execute(
+        "UPDATE translation_jobs SET deleted_at = ?1, updated_at = ?1
+          WHERE id = ?2 AND deleted_at IS NULL",
+        params![now_secs(), id],
+    )?;
+    Ok(DeleteOutcome {
+        deleted: false,
+        cancelling: true,
+    })
+}
+
+/* ---------------- 删书的闸门 ---------------- */
+
+/// 这本书里**正被 worker 占着**的任务 id。
+///
+/// 查询**不过滤 `deleted_at`**：墓碑也是这本书的任务，必须参与判定——上一版就是因为
+/// 查询条件自带 `deleted_at IS NULL`，第二次删书「看不见」第一次写下的墓碑，
+/// 直接级联把仍被使用的任务卷走了。
+pub fn leased_jobs_of_book(
+    conn: &Connection,
+    leases: &Leases,
+    book_id: &str,
+) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT id FROM translation_jobs WHERE book_id = ?1")?;
+    let ids = stmt.query_map(params![book_id], |r| r.get::<_, String>(0))?;
+    let mut busy = Vec::new();
+    for id in ids {
+        let id = id?;
+        if leases.contains_key(&id) {
+            busy.push(id);
+        }
+    }
+    Ok(busy)
+}
+
+/// 给这些任务置墓碑（幂等）。worker 在批次边界看到墓碑后会自己删掉自己，
+/// 并发出 `deleted` 事件——行永远不在 worker 背后消失。
+pub fn mark_deleting(conn: &Connection, ids: &[String]) -> Result<()> {
+    let now = now_secs();
+    for id in ids {
+        conn.execute(
+            "UPDATE translation_jobs SET deleted_at = COALESCE(deleted_at, ?1), updated_at = ?1
+              WHERE id = ?2",
+            params![now, id],
+        )?;
+    }
+    Ok(())
+}
+
+/* ---------------- 内部工具 ---------------- */
+
+fn ensure_book(conn: &Connection, book_id: &str) -> Result<()> {
+    let exists: Option<i64> = conn
+        .query_row("SELECT 1 FROM books WHERE id = ?1", params![book_id], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if exists.is_none() {
+        return Err(AppError::Other("这本书不在书架上了".to_string()));
+    }
+    Ok(())
+}
+
+fn find_job(
+    conn: &Connection,
+    book_id: &str,
+    task_type: &str,
+    scope_key: &str,
+    config_hash: &str,
+) -> Result<Option<(String, Option<i64>)>> {
+    /*
+     * 只看两种行：**活跃任务**与**墓碑**。
+     *
+     * 终态（completed / failed / cancelled）不算「已有的活儿」——用户翻完一章再翻一遍，
+     * 或者失败后不想重试而是重新建一个，都应该得到新任务。把它们也捞出来，
+     * 用户会看到一个「创建成功」却什么都没发生：create 返回了上周那个已完成的任务。
+     * 唯一索引的谓词也是这三个活跃状态，这里跟它对齐。
+     */
+    let row = conn
+        .query_row(
+            "SELECT id, deleted_at FROM translation_jobs
+              WHERE book_id = ?1 AND task_type = ?2 AND scope_key = ?3 AND config_hash = ?4
+                AND (deleted_at IS NOT NULL OR status IN ('queued','running','paused'))
+              ORDER BY created_at DESC LIMIT 1",
+            params![book_id, task_type, scope_key, config_hash],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
+        )
+        .optional()?;
+    Ok(row)
+}
+
+fn summary(conn: &Connection, id: &str) -> Result<JobSummary> {
+    let row = conn
+        .query_row(
+            "SELECT j.id, j.book_id, j.task_type, j.status, j.scope_key, j.total_batches,
+                    j.created_at, j.updated_at, j.started_at, j.finished_at,
+                    j.last_error, j.error_class,
+                    (SELECT COUNT(*) FROM translation_job_batches b
+                      WHERE b.job_id = j.id AND b.status = 'completed'),
+                    (SELECT COUNT(*) FROM translation_job_batches b
+                      WHERE b.job_id = j.id AND b.status = 'failed')
+               FROM translation_jobs j WHERE j.id = ?1",
+            params![id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, Option<i64>>(8)?,
+                    r.get::<_, Option<i64>>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                    r.get::<_, Option<String>>(11)?,
+                    r.get::<_, i64>(12)?,
+                    r.get::<_, i64>(13)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| AppError::Other("任务不存在".to_string()))?;
+
+    Ok(JobSummary {
+        id: row.0,
+        book_id: row.1,
+        task_type: row.2,
+        status: JobStatus::parse(&row.3)?,
+        scope_key: row.4,
+        total: row.5,
+        created_at: row.6,
+        updated_at: row.7,
+        started_at: row.8,
+        finished_at: row.9,
+        last_error: row.10,
+        error_class: row.11,
+        completed: row.12,
+        failed: row.13,
+    })
+}
+
+/// 落进 `config_json` 的快照：**没有 `api_key`**。
+/// 配置快照是为了「任务跑到一半用户改了设置也照旧」，不是为了备份凭据。
+#[derive(Serialize)]
+struct ConfigSnapshot {
+    endpoint: String,
+    model: String,
+    target: String,
+    kind: &'static str,
+    mode: &'static str,
+}
+
+impl From<&TranslateConfig> for ConfigSnapshot {
+    fn from(cfg: &TranslateConfig) -> Self {
+        ConfigSnapshot {
+            endpoint: cfg.endpoint.trim().to_string(),
+            model: normalize_model(&cfg.model),
+            target: normalize_target(&cfg.target),
+            kind: cfg.kind.as_str(),
+            mode: cfg.mode.as_str(),
+        }
+    }
+}
+
+fn sha16(text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .take(8)
+        .map(|b| format!("{b:02x}"))
         .collect()
 }
 
@@ -473,6 +1111,41 @@ mod tests {
             params![id, book, status.as_str(), hash],
         )
         .unwrap();
+    }
+
+    fn batch(text: &str) -> NewBatch {
+        NewBatch {
+            chapter_ref: None,
+            block_index: None,
+            source_text: text.to_string(),
+        }
+    }
+
+    fn input(book: &str, target: &str, batches: Vec<NewBatch>) -> CreateInput {
+        CreateInput {
+            book_id: book.into(),
+            task_type: TaskType::Novel,
+            scope: Scope::All,
+            config: TranslateConfig {
+                endpoint: "http://127.0.0.1:5001/v1/chat/completions".into(),
+                model: "m".into(),
+                target: target.into(),
+                api_key: "sk-should-not-be-stored".into(),
+                kind: Kind::Prose,
+                mode: Mode::Fluent,
+            },
+            batches,
+        }
+    }
+
+    fn no_leases() -> Leases {
+        Leases::new()
+    }
+
+    fn leases_with(ids: &[&str]) -> Leases {
+        ids.iter()
+            .map(|id| (id.to_string(), std::time::Instant::now()))
+            .collect()
     }
 
     /// 六态 × 四动作 = 24 格，逐格对照设计文档 2.2 的转换图。
@@ -700,43 +1373,31 @@ mod tests {
     /// 空批、非数组、数组里混进数字——三种都在建任务前拦住。
     #[test]
     fn plan_rejects_empty_or_malformed_batches() {
-        let empty = NewBatch {
-            chapter_ref: None,
-            block_index: None,
-            source_text: "[]",
-        };
-        assert!(validate_new_batches(&[empty])
+        assert!(validate_new_batches(&[batch("[]")])
             .unwrap_err()
             .to_string()
             .contains("第 1 批是空的"));
-
-        let not_array = NewBatch {
-            chapter_ref: None,
-            block_index: None,
-            source_text: "hello",
-        };
-        assert!(validate_new_batches(&[not_array]).is_err());
-
-        let mixed = NewBatch {
-            chapter_ref: Some("href:c1.xhtml"),
+        assert!(validate_new_batches(&[batch("hello")]).is_err());
+        assert!(validate_new_batches(&[NewBatch {
+            chapter_ref: Some("href:c1.xhtml".into()),
             block_index: Some(0),
-            source_text: r#"["ok", 42]"#,
-        };
-        assert!(validate_new_batches(&[mixed]).is_err());
+            source_text: r#"["ok", 42]"#.into(),
+        }])
+        .is_err());
     }
 
     #[test]
     fn plan_accepts_wellformed_batches() {
         let batches = [
             NewBatch {
-                chapter_ref: Some("href:c1.xhtml"),
+                chapter_ref: Some("href:c1.xhtml".into()),
                 block_index: Some(0),
-                source_text: r#"["第一段","第二段"]"#,
+                source_text: r#"["第一段","第二段"]"#.into(),
             },
             NewBatch {
-                chapter_ref: Some("href:c2.xhtml"),
+                chapter_ref: Some("href:c2.xhtml".into()),
                 block_index: Some(0),
-                source_text: r#"["第三段"]"#,
+                source_text: r#"["第三段"]"#.into(),
             },
         ];
         assert!(validate_new_batches(&batches).is_ok());
@@ -754,5 +1415,484 @@ mod tests {
         assert!(validate_translated(r#"["a"]"#, r#"["甲","乙"]"#).is_err());
         assert!(validate_translated(r#"["a"]"#, r#"[1]"#).is_err());
         assert!(validate_translated(r#"{"a":1}"#, r#"["甲"]"#).is_err());
+    }
+
+    /* ---------- 任务 API（P1.2.3） ---------- */
+
+    /// 连点两次「翻译本章」：第二次返回同一个任务，不是报错。
+    #[test]
+    fn create_is_idempotent_for_same_config() {
+        let conn = conn_with_book("b1");
+        let leases = no_leases();
+
+        let first = create(
+            &conn,
+            &leases,
+            input("b1", "简体中文", vec![batch(r#"["甲"]"#)]),
+        )
+        .unwrap();
+        assert!(first.created);
+
+        let second = create(
+            &conn,
+            &leases,
+            input("b1", "简体中文", vec![batch(r#"["甲"]"#)]),
+        )
+        .unwrap();
+        assert!(!second.created, "同配置第二次不能再建一条");
+        assert!(!second.cancelling);
+        assert_eq!(second.job.id, first.job.id);
+        assert_eq!(second.job.total, 1);
+    }
+
+    /// 换个目标语言 = 另一份译文 = 另一个任务，两个可以同时排队。
+    #[test]
+    fn create_allows_a_second_job_for_a_different_config() {
+        let conn = conn_with_book("b1");
+        let leases = no_leases();
+
+        let a = create(&conn, &leases, input("b1", "简体中文", vec![batch("[]")])).unwrap_err();
+        assert!(a.to_string().contains("第 1 批是空的"));
+
+        let zh = create(
+            &conn,
+            &leases,
+            input("b1", "简体中文", vec![batch(r#"["x"]"#)]),
+        )
+        .unwrap();
+        let en = create(&conn, &leases, input("b1", "英语", vec![batch(r#"["x"]"#)])).unwrap();
+        assert!(en.created);
+        assert_ne!(en.job.id, zh.job.id);
+        assert_eq!(list(&conn, Some("b1")).unwrap().len(), 2);
+    }
+
+    /// 终态不算「已有的活儿」：翻完一章再翻一遍、失败后不想重试而是重建，都该得到**新任务**。
+    /// 如果把终态也当成「命中」，用户会看到界面上什么都没发生。
+    #[test]
+    fn create_after_terminal_status_starts_a_new_job() {
+        let conn = conn_with_book("b1");
+        let first = create(
+            &conn,
+            &no_leases(),
+            input("b1", "简体中文", vec![batch(r#"["x"]"#)]),
+        )
+        .unwrap();
+
+        for done in [
+            JobStatus::Completed,
+            JobStatus::Failed,
+            JobStatus::Cancelled,
+        ] {
+            conn.execute(
+                "UPDATE translation_jobs SET status = ?1 WHERE id = ?2",
+                params![done.as_str(), first.job.id],
+            )
+            .unwrap();
+
+            let out = create(
+                &conn,
+                &no_leases(),
+                input("b1", "简体中文", vec![batch(r#"["x"]"#)]),
+            )
+            .unwrap();
+            assert!(out.created, "{} 之后应当能建新任务", done.as_str());
+            assert_ne!(out.job.id, first.job.id);
+
+            // 清掉新任务，保证下一轮仍是「第一个已终态」的场景
+            conn.execute(
+                "DELETE FROM translation_jobs WHERE id = ?1",
+                params![out.job.id],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn create_rejects_missing_book_and_empty_plan() {
+        let conn = conn_with_book("b1");
+        let leases = no_leases();
+
+        assert!(create(
+            &conn,
+            &leases,
+            input("nope", "简体中文", vec![batch(r#"["x"]"#)])
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("不在书架上"));
+        assert!(create(&conn, &leases, input("b1", "简体中文", Vec::new())).is_err());
+    }
+
+    /// 批次落库：seq 从 0 连续、状态 pending、原文原样存、哈希 16 位。
+    /// 另外验证配置快照里**没有** api_key——那是凭据，不该跟着任务进数据库。
+    #[test]
+    fn create_persists_batches_and_omits_api_key() {
+        let conn = conn_with_book("b1");
+        let leases = no_leases();
+        let out = create(
+            &conn,
+            &leases,
+            input(
+                "b1",
+                "简体中文",
+                vec![batch(r#"["一"]"#), batch(r#"["二","三"]"#)],
+            ),
+        )
+        .unwrap();
+
+        let detail = get(&conn, &out.job.id).unwrap();
+        assert_eq!(detail.batches.len(), 2);
+        assert_eq!(
+            detail.batches.iter().map(|b| b.seq).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        assert!(detail.batches.iter().all(|b| b.status == "pending"));
+        assert_eq!(detail.job.status, JobStatus::Queued);
+
+        let (text, hash): (String, String) = conn
+            .query_row(
+                "SELECT source_text, source_hash FROM translation_job_batches
+                  WHERE job_id = ?1 AND seq = 1",
+                params![out.job.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(text, r#"["二","三"]"#);
+        assert_eq!(hash.len(), 16);
+
+        let snapshot: String = conn
+            .query_row(
+                "SELECT config_json FROM translation_jobs WHERE id = ?1",
+                params![out.job.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            !snapshot.contains("sk-should-not-be-stored"),
+            "配置快照里出现了 Key：{snapshot}"
+        );
+        assert!(snapshot.contains("简体中文"));
+    }
+
+    /// 墓碑三分支之一：墓碑仍被 worker 持着 → 不删不建，返回 `cancelling`。
+    #[test]
+    fn create_returns_cancelling_while_a_tombstone_is_leased() {
+        let conn = conn_with_book("b1");
+        let first = create(
+            &conn,
+            &no_leases(),
+            input("b1", "简体中文", vec![batch(r#"["x"]"#)]),
+        )
+        .unwrap();
+
+        conn.execute(
+            "UPDATE translation_jobs SET deleted_at = 1 WHERE id = ?1",
+            params![first.job.id],
+        )
+        .unwrap();
+
+        let out = create(
+            &conn,
+            &leases_with(&[first.job.id.as_str()]),
+            input("b1", "简体中文", vec![batch(r#"["x"]"#)]),
+        )
+        .unwrap();
+
+        assert!(!out.created, "worker 还在用它，不能新建");
+        assert!(out.cancelling, "要告诉前端「上一轮正在收尾」");
+        assert_eq!(out.job.id, first.job.id);
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM translation_jobs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1, "墓碑不能被删");
+    }
+
+    /// 三分支之二：墓碑没有租约（上一个进程留下的）→ 清掉再建。
+    #[test]
+    fn create_replaces_an_unleased_tombstone() {
+        let conn = conn_with_book("b1");
+        let first = create(
+            &conn,
+            &no_leases(),
+            input("b1", "简体中文", vec![batch(r#"["x"]"#)]),
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE translation_jobs SET deleted_at = 1 WHERE id = ?1",
+            params![first.job.id],
+        )
+        .unwrap();
+
+        let out = create(
+            &conn,
+            &no_leases(),
+            input("b1", "简体中文", vec![batch(r#"["x"]"#)]),
+        )
+        .unwrap();
+
+        assert!(out.created);
+        assert_ne!(out.job.id, first.job.id);
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM translation_jobs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1, "旧墓碑该被清掉");
+    }
+
+    /// 有租约 → 软删；没租约 → 硬删。
+    #[test]
+    fn delete_is_hard_without_lease_and_soft_with_lease() {
+        let conn = conn_with_book("b1");
+        let free = create(
+            &conn,
+            &no_leases(),
+            input("b1", "简体中文", vec![batch(r#"["x"]"#)]),
+        )
+        .unwrap();
+        let out = delete(&conn, &no_leases(), &free.job.id).unwrap();
+        assert!(out.deleted && !out.cancelling);
+        assert!(read_status(&conn, &free.job.id).is_err(), "行应当消失");
+
+        let busy = create(
+            &conn,
+            &no_leases(),
+            input("b1", "英语", vec![batch(r#"["x"]"#)]),
+        )
+        .unwrap();
+        let out = delete(&conn, &leases_with(&[busy.job.id.as_str()]), &busy.job.id).unwrap();
+        assert!(!out.deleted && out.cancelling);
+        assert_eq!(read_status(&conn, &busy.job.id).unwrap(), JobStatus::Queued);
+        let tomb: Option<i64> = conn
+            .query_row(
+                "SELECT deleted_at FROM translation_jobs WHERE id = ?1",
+                params![busy.job.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(tomb.is_some(), "运行中的删除只置墓碑");
+    }
+
+    /// **停机场景**：写库失败后 worker 停了、租约释放了，但库里还是 `running`。
+    /// 这时用户删任务必须当场删掉——按 `status` 判会永远删不掉。
+    #[test]
+    fn delete_of_a_halted_running_job_succeeds() {
+        let conn = conn_with_book("b1");
+        add_job(&conn, "stuck", "b1", JobStatus::Running, "h1");
+
+        let out = delete(&conn, &no_leases(), "stuck").unwrap();
+        assert!(out.deleted, "没有租约就是没有执行者，硬删");
+        assert!(read_status(&conn, "stuck").is_err());
+    }
+
+    #[test]
+    fn delete_of_missing_job_errors() {
+        let conn = conn_with_book("b1");
+        assert!(delete(&conn, &no_leases(), "nope").is_err());
+    }
+
+    /// 重试：任务回队列，`failed` 批次回 pending、`attempts` 清零、`manual_retries+1`，
+    /// `completed` 批次一根汗毛都不动；任务级的上次失败原因也要清掉。
+    #[test]
+    fn retry_resets_failed_batches_only() {
+        let conn = conn_with_book("b1");
+        let out = create(
+            &conn,
+            &no_leases(),
+            input(
+                "b1",
+                "简体中文",
+                vec![batch(r#"["a"]"#), batch(r#"["b"]"#), batch(r#"["c"]"#)],
+            ),
+        )
+        .unwrap();
+        let id = out.job.id;
+
+        conn.execute_batch(&format!(
+            "UPDATE translation_job_batches SET status='completed', translated_text='[\"甲\"]'
+              WHERE job_id='{id}' AND seq=0;
+             UPDATE translation_job_batches SET status='failed', attempts=3, error_class='retryable',
+                    last_error='连不上' WHERE job_id='{id}' AND seq IN (1,2);
+             UPDATE translation_jobs SET status='failed', error_class='retryable',
+                    last_error='连不上', finished_at=99 WHERE id='{id}';"
+        ))
+        .unwrap();
+
+        let s = retry(&conn, &id).unwrap();
+        assert_eq!(s.status, JobStatus::Queued);
+        assert_eq!(s.failed, 0);
+        assert_eq!(s.completed, 1);
+        assert!(s.last_error.is_none(), "回队列后不该还挂着上次的失败原因");
+        assert!(s.finished_at.is_none());
+
+        let rows: Vec<(i64, String, i64, i64, Option<String>)> = conn
+            .prepare(
+                "SELECT seq, status, attempts, manual_retries, error_class
+                   FROM translation_job_batches WHERE job_id=?1 ORDER BY seq",
+            )
+            .unwrap()
+            .query_map(params![id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+
+        assert_eq!(rows[0].1, "completed", "已完成批次不能被重试清空");
+        assert_eq!(rows[1].1, "pending");
+        assert_eq!(rows[1].2, 0, "attempts 必须清零，否则永远选不中");
+        assert_eq!(rows[1].3, 1, "manual_retries 记这一轮手动重试");
+        assert!(rows[1].4.is_none());
+        assert_eq!(rows[2].1, "pending");
+    }
+
+    /// 文档点名的两条拒绝：`pause` 一个 `queued`、`resume` 一个 `failed`。
+    #[test]
+    fn pause_and_resume_reject_wrong_states() {
+        let conn = conn_with_book("b1");
+        let out = create(
+            &conn,
+            &no_leases(),
+            input("b1", "简体中文", vec![batch(r#"["x"]"#)]),
+        )
+        .unwrap();
+
+        assert!(simple_action(&conn, &out.job.id, JobAction::Pause).is_err());
+        assert!(simple_action(&conn, &out.job.id, JobAction::Resume).is_err());
+
+        conn.execute(
+            "UPDATE translation_jobs SET status='failed' WHERE id=?1",
+            params![out.job.id],
+        )
+        .unwrap();
+        assert!(simple_action(&conn, &out.job.id, JobAction::Resume).is_err());
+        assert_eq!(
+            simple_action(&conn, &out.job.id, JobAction::Retry)
+                .unwrap()
+                .status,
+            JobStatus::Queued
+        );
+    }
+
+    /// 列表默认不含墓碑，且能按书过滤。
+    #[test]
+    fn list_hides_tombstones_and_filters_by_book() {
+        let conn = conn_with_book("b1");
+        add_job(&conn, "b2book", "b1", JobStatus::Completed, "h2");
+        conn.execute(
+            "INSERT INTO books (id, type, format, path, size, mtime, title, added_at)
+             VALUES ('b2','novel','txt','/tmp/b2.txt',1,0,'另一本',0)",
+            [],
+        )
+        .unwrap();
+
+        let a = create(
+            &conn,
+            &no_leases(),
+            input("b1", "简体中文", vec![batch(r#"["x"]"#)]),
+        )
+        .unwrap();
+        let b = create(
+            &conn,
+            &no_leases(),
+            input("b2", "简体中文", vec![batch(r#"["y"]"#)]),
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE translation_jobs SET deleted_at = 1 WHERE id = ?1",
+            params![b.job.id],
+        )
+        .unwrap();
+
+        assert_eq!(
+            list(&conn, None).unwrap().len(),
+            2,
+            "两本书各剩一条（含预置）"
+        );
+        assert_eq!(list(&conn, Some("b1")).unwrap().len(), 2);
+        assert_eq!(list(&conn, Some("b2")).unwrap().len(), 0, "墓碑不出现");
+        assert!(get(&conn, &a.job.id).is_ok());
+    }
+
+    /// 删书闸门：**查询不过滤 `deleted_at`**，墓碑也是这本书的任务，必须参与判定。
+    /// 上一版就是因为过滤了它，第二次删书会绕过墓碑直接级联。
+    #[test]
+    fn book_gate_counts_tombstones_and_is_idempotent() {
+        let conn = conn_with_book("b1");
+        let out = create(
+            &conn,
+            &no_leases(),
+            input("b1", "简体中文", vec![batch(r#"["x"]"#)]),
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE translation_jobs SET deleted_at = 1 WHERE id = ?1",
+            params![out.job.id],
+        )
+        .unwrap();
+
+        // 已被置墓碑、且持租约：仍然算「忙」，第二次调用也一样
+        let busy = leased_jobs_of_book(&conn, &leases_with(&[out.job.id.as_str()]), "b1").unwrap();
+        assert_eq!(busy, vec![out.job.id.clone()]);
+        let busy2 = leased_jobs_of_book(&conn, &leases_with(&[out.job.id.as_str()]), "b1").unwrap();
+        assert_eq!(busy2, busy);
+
+        // 没有租约时不算忙——含「停机遗留 running」那种情况
+        assert!(leased_jobs_of_book(&conn, &no_leases(), "b1")
+            .unwrap()
+            .is_empty());
+
+        // 置墓碑可以重复调用，不覆盖原有时间
+        mark_deleting(&conn, &[out.job.id.clone()]).unwrap();
+        let at: i64 = conn
+            .query_row(
+                "SELECT deleted_at FROM translation_jobs WHERE id = ?1",
+                params![out.job.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(at, 1, "COALESCE 保留第一次的墓碑时间");
+    }
+
+    /// 删书的完整两步（命令层按这个顺序走）：
+    /// 第一次因为持租约只置墓碑、**书行与任务行都还在**；worker 收工后再删才能真正删掉。
+    #[test]
+    fn book_gate_blocks_until_the_worker_finishes() {
+        let conn = conn_with_book("b1");
+        let out = create(
+            &conn,
+            &no_leases(),
+            input("b1", "简体中文", vec![batch(r#"["x"]"#)]),
+        )
+        .unwrap();
+
+        // 第一次：有任务持租约
+        let busy = leased_jobs_of_book(&conn, &leases_with(&[out.job.id.as_str()]), "b1").unwrap();
+        assert_eq!(busy.len(), 1);
+        mark_deleting(&conn, &busy).unwrap();
+
+        let books: i64 = conn
+            .query_row("SELECT COUNT(*) FROM books", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(books, 1, "第一次不能删书");
+        assert_eq!(read_status(&conn, &out.job.id).unwrap(), JobStatus::Queued);
+
+        // 第二次：worker 收工，租约已释放
+        let busy = leased_jobs_of_book(&conn, &no_leases(), "b1").unwrap();
+        assert!(busy.is_empty());
+        {
+            // 命令层此时才删任务行，再删书（外键级联兜底）
+            conn.execute("DELETE FROM translation_jobs WHERE book_id = 'b1'", [])
+                .unwrap();
+            conn.execute("DELETE FROM books WHERE id = 'b1'", [])
+                .unwrap();
+        }
+        let jobs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM translation_jobs", [], |r| r.get(0))
+            .unwrap();
+        let batches: i64 = conn
+            .query_row("SELECT COUNT(*) FROM translation_job_batches", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!((jobs, batches), (0, 0));
     }
 }

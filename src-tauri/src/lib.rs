@@ -69,6 +69,9 @@ pub struct AppState {
     /// privacy.json 的内存副本。`unlocked()` 会被每次翻页调用，
     /// 在那里读一遍文件太亏，所以启动时读一次、写的时候同步更新。
     pub privacy_config: Mutex<privacy::PrivacyConfig>,
+    /// 翻译任务的运行时状态：生命周期锁（谁在用哪个任务）+ worker 健康。
+    /// 两者都只在内存里——进程一死就该消失，残留的 `running` 由启动恢复兜住。
+    pub jobs: jobs::JobRuntime,
 }
 
 impl AppState {
@@ -306,6 +309,7 @@ pub fn run() {
                 ocr: ocr::Ocr::new(),
                 privacy: Mutex::new(privacy::Session::default()),
                 privacy_config: Mutex::new(privacy_config),
+                jobs: jobs::JobRuntime::new(),
             });
 
             // 双击打开：argv 里带了一个书文件就先收进书库，前端挂载后会取走这本书的 id
@@ -412,6 +416,12 @@ pub fn run() {
             commands::ocr_clear,
             commands::ocr_blocks,
             commands::translate_texts,
+            commands::create_translation_job,
+            commands::get_translation_job,
+            commands::list_translation_jobs,
+            commands::act_on_translation_job,
+            commands::delete_translation_job,
+            commands::get_translation_worker_status,
             commands::secret_set,
             commands::secret_state,
             commands::secret_clear,

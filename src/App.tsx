@@ -986,6 +986,14 @@ export default function App() {
       const wasRoot = roots.some((root) => root.path === book.path);
       try {
         const report = await api.removeBook(book.id, false);
+        /*
+         * 有翻译任务正在用这本书：后端什么都没动（文件、记录都还在），
+         * 只给运行中的任务写了墓碑。这里如实说一句，别让用户以为移除成功了。
+         */
+        if (report.cancelling_jobs.length > 0) {
+          pushToast(`「${book.title}」有翻译任务正在收尾，稍后再移除`, "info");
+          return;
+        }
         await refresh();
         if (report.removed_copy) {
           pushToast(`已移除「${book.title}」，库内副本已清理`, "info");
@@ -1031,6 +1039,11 @@ export default function App() {
     setPendingDelete(null);
     try {
       const report = await api.removeBook(book.id, true);
+      if (report.cancelling_jobs.length > 0) {
+        // 文件没进回收站、记录也没删——和「删除成功」必须区分开
+        pushToast(`「${book.title}」有翻译任务正在收尾，稍后再删除`, "info");
+        return;
+      }
       await refresh();
       if (report.pending) {
         // 删除事务只走完前半段：文件进了回收站，记录还在。如实说清楚，

@@ -1,4 +1,5 @@
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import type { TranslateConfig } from "./lib/translate";
 import type {
   Book,
   EpubMeta,
@@ -34,12 +35,16 @@ export const api = {
   /**
    * 移除书籍：deleteFile 为 true 时连同本地文件一起删除（移入回收站）。
    * `removed_copy` 为 true 表示顺带清掉了库内副本（应用自己复制进来的那份）。
+   * `cancelling_jobs` 非空表示这本书还有翻译任务正被使用，**什么也没动**，
+   * 请提示「任务正在收尾」，等 `deleted` 事件后再试一次（服务端已置墓碑）。
    */
   removeBook: (id: string, deleteFile: boolean) =>
-    invoke<{ file_trashed: boolean; pending: boolean; removed_copy: boolean }>("remove_book", {
-      id,
-      deleteFile,
-    }),
+    invoke<{
+      file_trashed: boolean;
+      pending: boolean;
+      removed_copy: boolean;
+      cancelling_jobs: string[];
+    }>("remove_book", { id, deleteFile }),
   /** 重新定位：把记录指到新选的文件，保留阅读进度 */
   relocateBook: (id: string, path: string) => invoke<Book>("relocate_book", { id, path }),
   listBooks: (query?: string, kind?: string) =>
@@ -379,6 +384,104 @@ export interface LicenseText {
   name: string;
   body: string;
 }
+
+/*
+ * 翻译任务。
+ *
+ * 入参用 camelCase、返回值用 snake_case，看着不一致，但各有各的理由：
+ * 入参跟着 Tauri 的命令参数约定（`bookId` 而不是 `book_id`），返回值与项目里
+ * 其他结构（`Book`、`ScanReport`）一样直出 Rust 字段名。
+ */
+export type JobStatus = "queued" | "running" | "paused" | "completed" | "failed" | "cancelled";
+export type TaskType = "novel" | "epub" | "doc" | "pdf" | "manga";
+
+/** 翻译范围。与 Rust 侧 `jobs::Scope` 的 serde 标签一一对应 */
+export type JobScope =
+  | { kind: "all" }
+  | { kind: "chapters"; start: number; end: number }
+  | { kind: "href"; href: string }
+  | { kind: "pages"; start: number; end: number };
+
+export interface JobBatchInput {
+  chapterRef?: string | null;
+  blockIndex?: number | null;
+  /** 整批原文，JSON 字符串数组 */
+  sourceText: string;
+}
+
+export interface CreateJobInput {
+  bookId: string;
+  taskType: TaskType;
+  scope: JobScope;
+  config: TranslateConfig;
+  batches: JobBatchInput[];
+}
+
+export interface JobSummary {
+  id: string;
+  book_id: string;
+  task_type: TaskType;
+  status: JobStatus;
+  scope_key: string;
+  total: number;
+  completed: number;
+  failed: number;
+  created_at: number;
+  updated_at: number;
+  started_at: number | null;
+  finished_at: number | null;
+  last_error: string | null;
+  error_class: string | null;
+}
+
+export interface JobBatchMeta {
+  seq: number;
+  status: "pending" | "running" | "completed" | "failed";
+  chapter_ref: string | null;
+  block_index: number | null;
+  attempts: number;
+  manual_retries: number;
+  error_class: string | null;
+  last_error: string | null;
+  updated_at: number;
+}
+
+export interface JobDetail {
+  job: JobSummary;
+  batches: JobBatchMeta[];
+}
+
+export interface CreateJobOutcome {
+  job: JobSummary;
+  /** false 表示命中同配置的既有任务（幂等，不是错误） */
+  created: boolean;
+  /** true 表示上一轮正在收尾，这次什么也没建 */
+  cancelling: boolean;
+}
+
+export interface JobDeleteOutcome {
+  deleted: boolean;
+  cancelling: boolean;
+}
+
+export interface WorkerStatus {
+  state: "idle" | "running" | "halted";
+  job_id: string | null;
+  reason: string | null;
+  message: string | null;
+}
+
+export const jobApi = {
+  create: (input: CreateJobInput) => invoke<CreateJobOutcome>("create_translation_job", { input }),
+  get: (id: string) => invoke<JobDetail>("get_translation_job", { id }),
+  list: (bookId?: string | null) =>
+    invoke<JobSummary[]>("list_translation_jobs", { bookId: bookId ?? null }),
+  /** 暂停 / 继续 / 取消 / 重试。非法状态由后端拒绝，前端只管转述 */
+  act: (id: string, action: "pause" | "resume" | "cancel" | "retry") =>
+    invoke<JobSummary>("act_on_translation_job", { id, action }),
+  remove: (id: string) => invoke<JobDeleteOutcome>("delete_translation_job", { id }),
+  worker: () => invoke<WorkerStatus>("get_translation_worker_status"),
+};
 
 export const licenseApi = {
   /**
