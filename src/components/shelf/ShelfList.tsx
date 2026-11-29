@@ -81,9 +81,23 @@ export default function ShelfList({
             }}
             title={book.title}
           >
-            <div className="shelf-row-cover">
+            {/* 与网格卡片同一个 key：切视图时靠它把封面从旧位置接到新位置 */}
+            <div className="shelf-row-cover" data-flip-key={book.id}>
               {cover ? (
-                <img key={coverRev} src={cover} alt="" loading="lazy" draggable={false} />
+                <img
+                  key={coverRev}
+                  src={cover}
+                  alt=""
+                  loading="lazy"
+                  draggable={false}
+                  /* 与网格卡片同一套：解码完再淡入，缓存命中直接亮 */
+                  ref={(el) => {
+                    if (el?.complete) el.dataset.loaded = "";
+                  }}
+                  onLoad={(e) => {
+                    e.currentTarget.dataset.loaded = "";
+                  }}
+                />
               ) : (
                 <TitleCover title={book.title} format={book.format} kind={book.type} variant="thumb" />
               )}

@@ -500,9 +500,15 @@ export default function ReaderShell({ book, prefs, onExit, onProgress, onOpenSet
    * 此时没有章节可言，降级为「位置 Y%」（UX §4.1 降级条款）。
    */
   const noChapters = chapters.length === 1 && chapters[0].title === "全文";
+  /*
+   * 拖动时底栏文字跟手（v1.15）。原来固定用 percent，松手才跳——
+   * 拖动过程中屏幕上一个数字都不动，用户只能猜落点。
+   * 播报（announce）仍然只认 percent：拖动中每帧念一次是灾难。
+   */
+  const shownPercent = dragPercent ?? percent;
   const positionText = noChapters
-    ? `位置 ${Math.round(percent)}%`
-    : `第 ${chapterIndex + 1} 章 · ${Math.round(percent)}%`;
+    ? `位置 ${Math.round(shownPercent)}%`
+    : `第 ${chapterIndex + 1} 章 · ${Math.round(shownPercent)}%`;
 
   // ---- 屏幕阅读器播报（UX §7.3）----
   // 小说播报「第 X 章，42%」，降级时播「位置 42%」；播报用逗号、视觉用间隔点（§4.1）
@@ -698,6 +704,15 @@ export default function ReaderShell({ book, prefs, onExit, onProgress, onOpenSet
         }}
       >
         <div className="reader-progress">
+          {/* 气泡跟着滑块走：拖动时才出现，松手消失（位置由 --p 算，见 reader.css） */}
+          <span
+            className="reader-progress-bubble"
+            data-visible={dragPercent != null}
+            style={{ "--p": dragPercent ?? percent } as React.CSSProperties}
+            aria-hidden="true"
+          >
+            {Math.round(dragPercent ?? percent)}%
+          </span>
           <input
             className="slider"
             type="range"

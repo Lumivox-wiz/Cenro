@@ -114,14 +114,32 @@ export default function BookCard({
         }}
         title={book.title}
       >
-        <div className="card-cover">
+        {/* data-flip-key：视图切换与筛选结果的位移动画靠它认人（见 lib/flip.ts） */}
+        <div className="card-cover" data-flip-key={book.id}>
           {selecting && (
             <span className="card-check" aria-hidden="true">
               {selected && <Check size={13} strokeWidth={3} />}
             </span>
           )}
           {cover ? (
-            <img key={coverRev} src={cover} alt="" loading="lazy" draggable={false} />
+            <img
+              key={coverRev}
+              src={cover}
+              alt=""
+              loading="lazy"
+              draggable={false}
+              /*
+               * 解码完成才淡入（样式见 .card-cover > img）。写 DOM 属性而不是
+               * setState：一个书架最多 30 张封面，为一次淡入重渲染 30 次不值。
+               * ref 兜住缓存命中：此时 onLoad 未必再触发，但 complete 已是 true。
+               */
+              ref={(el) => {
+                if (el?.complete) el.dataset.loaded = "";
+              }}
+              onLoad={(e) => {
+                e.currentTarget.dataset.loaded = "";
+              }}
+            />
           ) : (
             // 没有可提取的封图：按格式族生成文字封面，而不是留一块灰底图标
             <TitleCover
@@ -137,6 +155,9 @@ export default function BookCard({
               {badge}
             </span>
           )}
+
+          {/* 触屏长按的进度环：由 .card-target:active 驱动，桌面不显示（见 components.css） */}
+          <span className="press-ring" aria-hidden="true" />
 
           {/* 悬停层：上次阅读 + 主操作，两段信息都在遮罩上，不压住书名 */}
           <div className="card-hover">

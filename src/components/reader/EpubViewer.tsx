@@ -586,9 +586,11 @@ export default function EpubViewer({
   // 屏幕阅读器播报（UX §7.3）：小说播报「第 X 章，Y%」，播报用逗号、视觉用间隔点（§4.1）
   // EPUB 的 spine 至少一项；单项时没有章节可言，降级为「位置 Y%」
   const noChapters = chapters.length <= 1;
+  /* 拖动时底栏文字与气泡跟手；播报仍只认 percent，避免每帧念一次 */
+  const shownPercent = dragPercent ?? percent;
   const positionText = noChapters
-    ? `位置 ${Math.round(percent)}%`
-    : `第 ${chapterIndex + 1} 章 · ${Math.round(percent)}%`;
+    ? `位置 ${Math.round(shownPercent)}%`
+    : `第 ${chapterIndex + 1} 章 · ${Math.round(shownPercent)}%`;
   const announce = useAnnounce(
     !meta
       ? ""
@@ -984,6 +986,14 @@ export default function EpubViewer({
         onMouseLeave={scheduleHide}
       >
         <div className="reader-progress">
+          <span
+            className="reader-progress-bubble"
+            data-visible={dragPercent != null}
+            style={{ "--p": dragPercent ?? percent } as React.CSSProperties}
+            aria-hidden="true"
+          >
+            {Math.round(dragPercent ?? percent)}%
+          </span>
           <input
             className="slider"
             type="range"

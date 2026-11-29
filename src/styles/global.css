@@ -100,6 +100,25 @@ img {
   }
 }
 
+/* ---------------- 主题切换的调光层（v1.15） ----------------
+
+ * 由 src/lib/wash.ts 动态插入：切主题前把**旧纸色**铺满一屏，再淡出，
+ * 遮住整屏明暗瞬变。只动 opacity 的单个合成层，不参与布局、不拦点击。
+ * 在这里而不是 components.css：它不属于任何一个组件，是主题机制的一部分。
+ */
+.theme-wash {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  pointer-events: none;
+  opacity: 1;
+  transition: opacity 220ms var(--ease-out);
+}
+
+.theme-wash[data-out="true"] {
+  opacity: 0;
+}
+
 /* ---------------- 移动端安全区 ---------------- */
 
 /*
@@ -193,6 +212,7 @@ html {
   /* 这几处要的是"真圆"，不是"更饱满的圆角" */
   .empty-icon,
   .pin-dot,
+  .press-ring,
   .slider::-webkit-slider-thumb,
   *::-webkit-scrollbar-thumb {
     corner-shape: round;

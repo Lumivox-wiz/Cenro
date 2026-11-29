@@ -326,6 +326,43 @@
   height: 100%;
   display: flex;
   align-items: center;
+  /* 气泡按百分比定位，需要它当定位容器 */
+  position: relative;
+}
+
+/*
+ * 拖动进度条时的数值气泡（v1.15）。
+ *
+ * 之前拖动过程中屏幕上一个数字都不动（底栏文字也只认松手后的值），
+ * 用户只能凭手感猜落点。气泡挂在滑块正上方，跟手移动。
+ *
+ * 位置算法要扣掉 thumb 自身的宽度：range 的 0% 对应 thumb 的**中心**在 6px 处，
+ * 不是左边缘。直接 left: p% 在两端会偏出半个 thumb（6px），越到两头越明显。
+ */
+.reader-progress-bubble {
+  position: absolute;
+  bottom: calc(100% - 4px);
+  left: calc(var(--sp-3) / 2 + (100% - var(--sp-3)) * var(--p) / 100);
+  transform: translateX(-50%) translateY(3px);
+  padding: 1px var(--sp-2);
+  border-radius: var(--r-sm);
+  background: var(--c-bg-elevated);
+  border: 1px solid var(--c-border-subtle);
+  box-shadow: var(--shadow-popover);
+  color: var(--c-text-secondary);
+  font-size: var(--fs-11);
+  line-height: 1.6;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+
+.reader-progress-bubble[data-visible="true"] {
+  opacity: 1;
+  transform: translateX(-50%);
 }
 
 .reader-page-indicator {

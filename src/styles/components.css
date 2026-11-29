@@ -604,6 +604,8 @@
   flex: 1;
   overflow: hidden;
   text-overflow: ellipsis;
+  /* 折叠时淡出、展开时淡入（配合下面的 [data-sidebar-anim]） */
+  transition: opacity 110ms var(--ease-out);
 }
 
 .sidebar-count {
@@ -611,6 +613,7 @@
   color: var(--c-text-tertiary);
   font-variant-numeric: tabular-nums;
   opacity: 0.85;
+  transition: opacity 110ms var(--ease-out);
 }
 
 .sidebar-item[aria-current="true"] .sidebar-count {
@@ -637,6 +640,7 @@
   gap: 2px;
 }
 
+
 .app-shell[data-sidebar="collapsed"] .sidebar-count {
   display: block;
   font-size: var(--fs-11);
@@ -645,6 +649,32 @@
   color: var(--c-text-secondary);
   opacity: 1;
   pointer-events: none;
+}
+
+/*
+ * 折叠 / 展开的过渡期（v1.15）。
+ *
+ * 宽度本身早有 180ms 过渡，但「行排版 → 纵向堆叠」是属性选择器瞬切的：
+ * 原来在 t=0 就切，图标与计数在收窄过程中横移、跳位，标签也「啪」地消失。
+ * App 在切换时挂上 data-sidebar-anim 约 240ms：
+ *
+ * · out（收起）：条目不切纵向，宽度先收，标签与计数同时淡出；
+ *   宽度走完、标记撤掉，才换成 64px 的纵向排版——计数从侧面挪到图标下方，
+ *   因为那时栏已经很窄，这一下更像「停下来」而不是「跳一下」。
+ * · in（展开）：反向不做排版覆盖（保持纵向，避免 t=0 立刻跳成横排），
+ *   标签在标记撤掉后才淡入，读作「栏开好了，字才出来」。
+ * 位置：必须排在上面两条 collapsed 规则之后——同特异性下后写的赢，
+ * 第一版放在 .sidebar-count 之前，折叠态那里又把 opacity 写回 1，计数根本没淡出。
+ */
+.app-shell[data-sidebar-anim] .sidebar-label,
+.app-shell[data-sidebar-anim] .sidebar-count {
+  opacity: 0;
+}
+
+.app-shell[data-sidebar-anim="out"] .sidebar-item {
+  height: 40px;
+  flex-direction: row;
+  justify-content: flex-start;
 }
 
 @media (max-width: 1199px) {
@@ -862,6 +892,28 @@
 }
 
 /*
+ * 封面解码完成才亮（v1.15）。
+ *
+ * 懒加载 + 图片解码是异步的：之前每张封面都是「突然出现」，滚动时整屏封面
+ * 一片片硬切进来。现在先留空（底色是 --c-bg-app 的纸色块），解码完 160ms 淡入。
+ * data-loaded 由 img 的 onLoad 写、缓存命中时由 ref 里的 complete 直接写，
+ * 都不走 React state——一屏 30 张封面不该为了一次淡入重渲染 30 次。
+ *
+ * 不用 scale：卡片封面本来就带 hover 缩放，两套 transform 会打架；
+ * 40×60 的列表缩略图上 1.02 的缩放还看不出来，反而糊。
+ */
+.card-cover > img,
+.shelf-row-cover img {
+  opacity: 0;
+  transition: opacity var(--dur-page) var(--ease-out);
+}
+
+.card-cover > img[data-loaded],
+.shelf-row-cover img[data-loaded] {
+  opacity: 1;
+}
+
+/*
  * 卡片异常态（UI §5.4）。
  * 只降整卡透明度、不换成灰色占位图：用户需要继续认得出这是哪本书。
  */
@@ -955,6 +1007,62 @@
   content: "";
   position: absolute;
   inset: -6px;
+}
+
+/*
+ * 长按的可视进度环（v1.15）。
+ *
+ * 长按 450ms 才出菜单，但按下时屏幕上什么都没有：用户不知道要按多久，
+ * 松早了就变成一次点击，松晚了菜单已经弹出来了。这一圈把「还要按多久」画出来。
+ *
+ * 三条约束：
+ * 1. **只在触屏出现**（hover: none）。桌面右键就能叫出菜单，鼠标按下时闪一圈
+ *    只会是噪音；而且桌面 :active 在拖动选区时会长时间保持。
+ * 2. **前 26% 不画**（约 117ms）：轻点一下也走 :active，如果立刻从 0 开始扫，
+ *    快速点击会闪一段弧。留出静默期后，短按什么都看不到，长按才从 0 扫到满。
+ * 3. 用 @property 把角度注册成可插值的 <angle>，conic-gradient 才能渐变；
+ *    不支持 @property 的内核下 --press 保持 0deg，环不出现——只是少一个提示，不报错。
+ */
+@property --press {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+
+.press-ring {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 52px;
+  height: 52px;
+  border-radius: var(--r-full);
+  display: none;
+  pointer-events: none;
+  /* 只留环身：中间挖空，避免一块白饼盖住封面 */
+  --press-mask: radial-gradient(closest-side, transparent 86%, #000 88%);
+  mask: var(--press-mask);
+  -webkit-mask: var(--press-mask);
+  background: conic-gradient(rgba(255, 255, 255, 0.92) var(--press), transparent 0);
+}
+
+@media (hover: none) {
+  .press-ring {
+    display: block;
+  }
+
+  .card-target:active .press-ring {
+    animation: press-ring 450ms linear forwards;
+  }
+}
+
+@keyframes press-ring {
+  0%,
+  26% {
+    --press: 0deg;
+  }
+  100% {
+    --press: 360deg;
+  }
 }
 
 .shelf-row[data-state="missing"] {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import { UploadCloud } from "lucide-react";
@@ -15,6 +15,8 @@ import {
 } from "./lib/mobileImport";
 import { BOOK_EXTENSIONS } from "./lib/formats";
 import { progressPercent } from "./lib/format";
+import { screenPaperColor, washFrom } from "./lib/wash";
+import { captureFlip, playFlip, type FlipSnapshot } from "./lib/flip";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { useAndroidBack } from "./lib/useAndroidBack";
 import { useContextMenuGuard } from "./lib/useContextMenuGuard";
@@ -259,6 +261,13 @@ export default function App() {
   }, []);
 
   const setPrefs = useCallback((patch: Partial<Prefs>) => {
+    /*
+     * 主题切换要先取「旧纸色」再改 data-theme，顺序反了就只能拿到新色，
+     * 铺上去与背景同色，等于没做。取值放在 updater 之外，
+     * 避免 StrictMode 下 updater 被调用两次（会插两层遮罩，虽然会被去重，但没必要）。
+     */
+    const paper = "theme" in patch || "readerTheme" in patch ? screenPaperColor() : null;
+
     setPrefsState((prev) => {
       const next = { ...prev, ...patch };
       savePrefs(next);
@@ -270,6 +279,8 @@ export default function App() {
       applyReaderVars(next);
       return next;
     });
+
+    if (paper) washFrom(paper);
   }, []);
 
   const refresh = useCallback(async () => {
@@ -372,6 +383,23 @@ export default function App() {
    */
   const shellRef = useRef<HTMLDivElement>(null);
 
+  /**
+   * 书架位移动画的状态（v1.16，见 lib/flip.ts）。
+   *
+   * flipSnap 存「上次布局稳定时每本书封面的位置」，flipAnims 存正在播的动画。
+   * 之所以要自己持有 Animation 句柄：中途再变一次时得先 cancel，
+   * 否则 getBoundingClientRect 量到的是动画途中的位置，下一次位移就错了。
+   */
+  const shelfRef = useRef<HTMLDivElement>(null);
+  const flipSnap = useRef<FlipSnapshot | null>(null);
+  const flipAnims = useRef<Animation[]>([]);
+
+  const syncFlipSnapshot = useCallback(() => {
+    const root = shelfRef.current;
+    if (!root) return;
+    flipSnap.current = captureFlip(root, root.closest<HTMLElement>(".content")?.scrollTop ?? 0);
+  }, []);
+
   useEffect(() => {
     const shell = shellRef.current;
     const scroller = shell?.querySelector<HTMLElement>(".content");
@@ -393,12 +421,37 @@ export default function App() {
     };
   }, []);
 
+  /** 折叠动画期间钉住条目排版用的计时器（见 components.css 的 [data-sidebar-anim]） */
+  const sidebarAnimTimer = useRef<number | undefined>(undefined);
+
   const toggleSidebar = useCallback(() => {
     const effectivelyCollapsed =
       prefs.sidebar === "collapsed" ||
       (prefs.sidebar === "auto" && window.innerWidth < 1200);
-    setPrefs({ sidebar: effectivelyCollapsed ? "expanded" : "collapsed" });
-  }, [prefs.sidebar, setPrefs]);
+    const next = effectivelyCollapsed ? "expanded" : "collapsed";
+
+    /*
+     * 宽度已经在 CSS 里过渡 180ms，但条目排版（行 → 纵向堆叠）是属性选择器瞬切的：
+     * 原来它在 t=0 就切，于是图标与计数在收窄过程中横移、跳位，标签也「啪」地消失。
+     * 这里挂一个短暂的方向标记，让排版切换等到宽度走完，标签在这 180ms 里淡出。
+     */
+    const shell = document.querySelector<HTMLElement>(".app-shell");
+    if (shell) {
+      shell.dataset.sidebarAnim = next === "collapsed" ? "out" : "in";
+      window.clearTimeout(sidebarAnimTimer.current);
+      sidebarAnimTimer.current = window.setTimeout(() => {
+        delete shell.dataset.sidebarAnim;
+        /*
+         * 侧栏收放让整片网格横移一百多像素，但这条路径不经过 visible，
+         * 位置快照会停在旧位置上。等宽度走完补记一次，
+         * 否则下一次筛选的 FLIP 会从「侧栏还没动时」的坐标飞过来。
+         */
+        syncFlipSnapshot();
+      }, 240);
+    }
+
+    setPrefs({ sidebar: next });
+  }, [prefs.sidebar, setPrefs, syncFlipSnapshot]);
 
   const runScan = useCallback(
     async (silent = false) => {
@@ -1215,6 +1268,61 @@ export default function App() {
     }
   }, [pushToast, selection]);
 
+  /*
+   * 视图切换 / 筛选 / 排序的位移动画（v1.16，FLIP）。
+   *
+   * 网格与列表是两套 DOM，React 换结构时元素是重建的，没有任何一条 CSS 属性
+   * 能「从卡片位置过渡到行位置」。所以换之前记位置、换之后立刻反向位移回去，
+   * 元素本身瞬移、视觉上连着。只动封面：两个视图的封面都是 2:3，
+   * scale 不失真；文字跟着缩会糊，不如让它直接换。
+   *
+   * 触发条件只有这两个：结果集变了（visible 换了引用）、视图变了。
+   * 别的重渲染（刷新书库、弹 toast）不该让整书架再动一次。
+   */
+  useLayoutEffect(() => {
+    const root = shelfRef.current;
+    if (!root) return;
+    // 上一轮可能还在跑：先取消再量，否则量到的是动画途中的位置
+    for (const a of flipAnims.current) a.cancel();
+    const scroll = root.closest<HTMLElement>(".content")?.scrollTop ?? 0;
+    const { animations, snapshot } = playFlip(root, flipSnap.current, scroll);
+    flipAnims.current = animations;
+    // playFlip 在起动画之前量的位置，所以这份快照是布局位置而不是中间态
+    flipSnap.current = snapshot;
+  }, [visible, prefs.view]);
+
+  /*
+   * 兜底记录：布局只要不在动，就把封面位置记下来。
+   *
+   * 侧栏收放、窗口缩放都会让封面挪位置，但它们不经过 visible。
+   * 必须排在上面那个 effect 之后——它先跑；正在播动画时这里靠 playState 让路，
+   * 免得把动画途中的位置写进快照。
+   */
+  useLayoutEffect(() => {
+    // 读书时每翻一页都会重渲染，书架在下面看不见：别为一次不可见的布局读 rect
+    if (readingBook) return;
+    if (flipAnims.current.some((a) => a.playState === "running")) return;
+    flipAnims.current = [];
+    syncFlipSnapshot();
+  });
+
+  /*
+   * 窗口尺寸变化不经过渲染，兜底记录会停在旧位置。
+   * 拖窗口改大小之后紧接着筛选，卡片就会从旧坐标飞过来——延迟 200ms 补记一次。
+   */
+  useEffect(() => {
+    let timer: number | undefined;
+    const onResize = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(syncFlipSnapshot, 200);
+    };
+    window.addEventListener("resize", onResize);
+    return () => {
+      window.removeEventListener("resize", onResize);
+      window.clearTimeout(timer);
+    };
+  }, [syncFlipSnapshot]);
+
   const body =
     loading ? (
       <ShelfSkeleton />
@@ -1450,7 +1558,7 @@ export default function App() {
             setShelfMenu({ x: e.clientX, y: e.clientY });
           }}
         >
-          <div className="content-inner">
+          <div className="content-inner" ref={shelfRef}>
             {tagFilter && (
               <div className="tag-filter-bar">
                 <span className="tag-filter-label">标签</span>

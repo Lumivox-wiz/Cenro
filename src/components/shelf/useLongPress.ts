@@ -20,6 +20,11 @@ export function useLongPress(onMenu: (book: Book, x: number, y: number) => void)
       const { clientX, clientY } = e;
       timer.current = window.setTimeout(() => {
         fired.current = true;
+        /*
+         * 触觉反馈，尽力而为：Android WebView 多半是空操作，震动只是加分项，
+         * 真正告诉用户「按够了」的是封面上的进度环（.press-ring）。
+         */
+        navigator.vibrate?.(12);
         onMenu(book, clientX, clientY);
       }, 450);
     },
