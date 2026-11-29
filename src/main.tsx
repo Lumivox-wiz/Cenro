@@ -12,6 +12,7 @@ import "./styles/themes.css";
 import "./styles/global.css";
 import "./styles/components.css";
 import "./styles/reader.css";
+import "./styles/jobs.css";
 
 // 浏览器里 `npm run dev` 时补一个假后端，方便截图与视觉自查。
 // 生产构建中 import.meta.env.DEV 为 false，整段被消除；真 Tauri 里内部已跳过。

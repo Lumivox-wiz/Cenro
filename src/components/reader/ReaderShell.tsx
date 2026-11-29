@@ -4,6 +4,7 @@ import {
   Bookmark,
   Columns2,
   HelpCircle,
+  Languages,
   List,
   Rows3,
   Search,
@@ -11,6 +12,7 @@ import {
   X,
 } from "lucide-react";
 import type { Book, Progress } from "../../types";
+import type { JobScope } from "../../api";
 import { annotationApi, errorText, type Annotation } from "../../api";
 import type { Prefs } from "../../lib/prefs";
 import { PAGE_GAP, useTextReader, type ReaderMode } from "../../lib/useTextReader";
@@ -64,9 +66,22 @@ interface Props {
   onExit: () => void;
   onProgress: (progress: Progress) => void;
   onOpenSettings: () => void;
+  /** 把当前这一章排进翻译队列。段落按空行切好交给上层，这里不碰网络 */
+  onTranslateChapter?: (input: {
+    paragraphs: string[];
+    scope: JobScope;
+    chapterRef: string;
+  }) => void;
 }
 
-export default function ReaderShell({ book, prefs, onExit, onProgress, onOpenSettings }: Props) {
+export default function ReaderShell({
+  book,
+  prefs,
+  onExit,
+  onProgress,
+  onOpenSettings,
+  onTranslateChapter,
+}: Props) {
   const reader = useTextReader({ book, prefs, onProgress });
   const {
     meta,
@@ -104,6 +119,20 @@ export default function ReaderShell({ book, prefs, onExit, onProgress, onOpenSet
       total: meta.total_bytes,
     };
   }, [chapterIndex, meta, percent]);
+
+  /**
+   * 翻译本章。段落在这里切好交给上层——上层只管建任务与开面板，
+   * 不该知道 TXT 是「按行分段」这件事。
+   */
+  const translateChapter = useCallback(() => {
+    if (!onTranslateChapter || !content.trim()) return;
+    const start = chapterIndex + 1;
+    onTranslateChapter({
+      paragraphs: content.split(/\n+/),
+      scope: { kind: "chapters", start, end: start },
+      chapterRef: `txt:${start}`,
+    });
+  }, [onTranslateChapter, content, chapterIndex]);
 
   const currentLabel = useCallback(() => {
     const title = chapters[chapterIndex]?.title?.trim();
@@ -664,6 +693,17 @@ export default function ReaderShell({ book, prefs, onExit, onProgress, onOpenSet
         >
           <Search size={20} strokeWidth={2} />
         </button>
+
+        {onTranslateChapter && (
+          <button
+            className="reader-toolbar-btn reader-translate"
+            onClick={translateChapter}
+            aria-label="翻译本章"
+            title="翻译本章"
+          >
+            <Languages size={20} strokeWidth={2} />
+          </button>
+        )}
 
         <button
           className="reader-toolbar-btn"

@@ -1981,8 +1981,20 @@ pub fn delete_translation_job(
     Ok(outcome)
 }
 
-/// worker 健康状态。
+/// 一个任务的逐批原文与译文。
 ///
+/// 单独一条命令，不进 `get_translation_job`：进度事件每秒都可能来一次，
+/// 跟着它传几百 KB 的正文会让 IPC 变成瓶颈，而那一刻前端只需要「第几批好了」。
+#[tauri::command]
+pub fn translation_job_text(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Vec<crate::jobs::BatchText>> {
+    let conn = lock_conn(&state)?;
+    crate::jobs::job_text(&conn, &id)
+}
+
+/// worker 健康状态。
 /// 「halted 只发一次事件」不够：事件不留历史，前端错过就永远以为在跑。
 /// 所以事件负责实时、这条命令负责补齐（挂载时查一次，之后每次开面板再查）。
 #[tauri::command]

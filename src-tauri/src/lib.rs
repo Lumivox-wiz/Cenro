@@ -466,6 +466,7 @@ pub fn run() {
             commands::list_translation_jobs,
             commands::act_on_translation_job,
             commands::delete_translation_job,
+            commands::translation_job_text,
             commands::get_translation_worker_status,
             commands::secret_set,
             commands::secret_state,

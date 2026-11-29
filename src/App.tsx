@@ -2,10 +2,12 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import { UploadCloud } from "lucide-react";
-import { api, docxApi, errorText, fileUrl, mdApi, privacyApi, tagApi, xlsxApi } from "./api";
-import type { TagCount } from "./api";
+import { api, docxApi, errorText, fileUrl, jobApi, mdApi, privacyApi, tagApi, xlsxApi } from "./api";
+import type { JobScope, TagCount, TaskType } from "./api";
 import { installGlobalErrorLogging, logError, logInfo, logWarn } from "./lib/log";
-import { migrateLegacyApiKey } from "./lib/translate";
+import { loadConfig, migrateLegacyApiKey } from "./lib/translate";
+import { isActiveJob, toBatches, useTranslationJobs } from "./lib/jobs";
+import JobPanel from "./components/translate/JobPanel";
 import { computeStats } from "./lib/stats";
 import type { PrivacyStatus } from "./api";
 import { IS_MOBILE } from "./lib/platform";
@@ -122,6 +124,17 @@ export default function App() {
   /** 拖拽文件悬停在窗口上：显示全窗口投放层 */
   const [dropActive, setDropActive] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  /*
+   * 翻译任务面板。挂在 App 上而不是阅读页里：关掉阅读页之后它照旧能看进度。
+   * `?panel=jobs` 只对开发期有效（生产构建里 DEV 是 false，整段被消除），
+   * 为的是能直接截到面板的样子——它平时要点两下才出来。
+   */
+  const [jobPanelOpen, setJobPanelOpen] = useState(
+    () =>
+      import.meta.env.DEV &&
+      new URLSearchParams(window.location.search).get("panel") === "jobs",
+  );
+  const { jobs, worker, refresh: refreshJobs } = useTranslationJobs();
   const [toasts, setToasts] = useState<ToastData[]>([]);
   /** 导入失败明细。有值就弹对话框，空则不显示。 */
   const [importFailures, setImportFailures] = useState<ScanFailure[] | null>(null);
@@ -817,6 +830,54 @@ export default function App() {
     openBookRef.current = handleOpen;
   }, [handleOpen]);
 
+  /**
+   * 把当前这一章排进翻译队列。
+   *
+   * 为什么由阅读器传段落而不是后端抽文本：文本已经在这一层了（TXT 是整章字符串，
+   * EPUB 是刚解析好的正文），再从硬盘读一遍只是把同一件事做两次。
+   * PDF 与漫画不给这个入口——前者要 pdf.js 抽文字层，后者走 OCR 那条完全不同的链路。
+   */
+  const translateChapter = useCallback(
+    async (input: { paragraphs: string[]; scope: JobScope; chapterRef: string }) => {
+      if (!readingBook) return;
+      const batches = toBatches(input.paragraphs, input.chapterRef);
+      if (batches.length === 0) {
+        pushToast("这一章没有可翻译的正文", "info");
+        return;
+      }
+      const taskType: TaskType =
+        readingBook.format === "epub" ? "epub" : readingBook.type === "novel" ? "novel" : "doc";
+      try {
+        const out = await jobApi.create({
+          bookId: readingBook.id,
+          taskType,
+          scope: input.scope,
+          // 场景固定 prose：这里给的是章节正文，气泡那是漫画那条链路
+          config: loadConfig("prose"),
+          batches,
+        });
+        if (out.cancelling) {
+          pushToast("上一轮任务正在收尾，稍等一下再开始", "info");
+        } else if (!out.created) {
+          pushToast("这一章已经在队列里了", "info");
+        }
+        setJobPanelOpen(true);
+        await refreshJobs();
+      } catch (e) {
+        pushToast(`排不进翻译队列：${errorText(e)}`, "danger");
+      }
+    },
+    [readingBook, pushToast, refreshJobs],
+  );
+
+  const activeJobCount = useMemo(() => jobs.filter(isActiveJob).length, [jobs]);
+
+  /** 任务面板里显示书名用。找不到（书刚被删）就给一句中性描述 */
+  const bookTitleOf = useCallback(
+    (id: string) => books.find((b) => b.id === id)?.title ?? "已移除的书",
+    [books],
+  );
+
   /** 设置抽屉退场：同理，先播动画再卸载 */
   const closeSettings = useCallback(() => {
     if (settingsClosing) return;
@@ -1479,6 +1540,7 @@ export default function App() {
             onExit={handleExitReader}
             onProgress={handleProgress}
             onOpenSettings={() => setSettingsOpen(true)}
+            onTranslateChapter={translateChapter}
           />
         ) : (
           <ReaderShell
@@ -1487,7 +1549,7 @@ export default function App() {
             onExit={handleExitReader}
             onProgress={handleProgress}
             onOpenSettings={() => setSettingsOpen(true)}
-  
+            onTranslateChapter={translateChapter}
           />
         )}
     </div>
@@ -1571,6 +1633,10 @@ export default function App() {
           tags={tags}
           tag={tagFilter}
           onTag={setTagFilter}
+          onOpenJobs={() => setJobPanelOpen(true)}
+          jobTotal={jobs.length}
+          jobActive={activeJobCount}
+          jobHalted={worker?.state === "halted"}
         />
         <main
           className="content"
@@ -1624,6 +1690,16 @@ export default function App() {
 
       {readerNode}
       {settingsNode}
+      {jobPanelOpen && (
+        <JobPanel
+          open={jobPanelOpen}
+          onClose={() => setJobPanelOpen(false)}
+          jobs={jobs}
+          worker={worker}
+          bookTitle={bookTitleOf}
+          onChanged={refreshJobs}
+        />
+      )}
 
       {shelfMenu && (
         <ShelfMenu

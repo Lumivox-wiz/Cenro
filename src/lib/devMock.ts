@@ -237,6 +237,57 @@ export function installDevMock(): void {
   const books = makeBooks();
   const roots: LibraryRoot[] = [{ id: 1, path: "C:\\Books", added_at: books[0].added_at }];
 
+  /*
+   * 翻译任务：三种状态各一条，外加一条「有批次失败」的。
+   * 面板的视觉自查靠它——真实后端里这几个数只会在跑了几分钟之后才出现。
+   */
+  const nowSec = Math.floor(Date.now() / 1000);
+  const job = (
+    id: string,
+    bookId: string,
+    status: string,
+    total: number,
+    completed: number,
+    failed: number,
+    scope: string,
+    error: string | null = null,
+  ) => ({
+    id,
+    book_id: bookId,
+    task_type: "epub",
+    status,
+    scope_key: scope,
+    total,
+    completed,
+    failed,
+    created_at: nowSec - 600,
+    updated_at: nowSec - 30,
+    started_at: nowSec - 590,
+    finished_at: status === "completed" || status === "failed" ? nowSec - 40 : null,
+    last_error: error,
+    error_class: error ? "retryable" : null,
+  });
+  const jobs = [
+    job("job-1", books[0].id, "running", 15, 9, 0, "href:OEBPS/text/c3.xhtml"),
+    job("job-2", books[1].id, "paused", 12, 4, 0, "ch:7-7"),
+    job("job-3", books[4].id, "completed", 8, 8, 0, "pg:58-61"),
+    job(
+      "job-4",
+      books[0].id,
+      "failed",
+      10,
+      7,
+      3,
+      "href:OEBPS/text/c4.xhtml",
+      "翻译服务返回 500。服务端出错了，看看推理服务的窗口里有没有报错。",
+    ),
+  ];
+  const jobText = [
+    "雪在傍晚停了。站台上的灯一盏接一盏亮起来，把铁轨照成两条并行的银线。",
+    "她把信折好，塞进大衣内袋，指尖在袋口停了一会儿才松开。",
+    "列车进站时几乎没有声音，只有风被压到车底去的闷响。",
+  ];
+
   // 标签：内存里一份 Map，够侧栏与编辑弹窗走通
   const bookTags = new Map<string, string[]>();
   const tagList = () => {
@@ -262,6 +313,17 @@ export function installDevMock(): void {
     },
     library_stats: () => books.length,
     get_book: (a) => books.find((b) => b.id === a.id) ?? null,
+    /*
+     * `?open=epub` / `?open=txt` / `?open=pdf` 直接进阅读页。
+     * 截图与视觉自查没法「点一下卡片」，只能从启动参数进——真后端这条走的是
+     * `startup::book_arg()`（双击文件打开），语义一致。
+     */
+    take_startup_book: () => {
+      const want = new URLSearchParams(location.search).get("open");
+      if (!want) return null;
+      const hit = books.find((b) => b.format === want) ?? books[0];
+      return hit.id;
+    },
     book_kind: (a) => books.find((b) => b.id === a.id)?.type ?? "novel",
     save_progress: () => null,
     update_book_meta: (a) => {
@@ -285,6 +347,26 @@ export function installDevMock(): void {
       failures: [],
       elapsed_ms: 42,
     }),
+    /* 翻译任务：任务面板的视觉自查用（真后端里这些数要跑几分钟才有） */
+    list_translation_jobs: () => jobs,
+    get_translation_worker_status: () => ({
+      state: "running",
+      job_id: "job-1",
+      reason: null,
+      message: null,
+    }),
+    translation_job_text: () => [
+      { seq: 0, status: "completed", chapter_ref: "href:c3.xhtml", block_index: 0,
+        error_class: null, last_error: null, source: jobText, translated: jobText },
+      { seq: 1, status: "failed", chapter_ref: "href:c3.xhtml", block_index: 3,
+        error_class: "retryable",
+        last_error: "翻译服务 90 秒没有响应（http://127.0.0.1:5001/v1/chat/completions）。",
+        source: [], translated: [] },
+    ],
+    act_on_translation_job: (a) => jobs.find((j) => j.id === a.id) ?? jobs[0],
+    delete_translation_job: () => ({ deleted: true, cancelling: false }),
+    create_translation_job: () => ({ job: jobs[0], created: false, cancelling: false }),
+
     open_text_book: () => textBook(),
     read_text_range: (a) => textRange(a.start as number, a.end as number),
     privacy_status: () => ({ enabled: false, unlocked: true, lock_after_minutes: 0, private_books: 0 }),

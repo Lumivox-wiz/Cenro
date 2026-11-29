@@ -5,6 +5,7 @@ import {
   FileType,
   Folder,
   Images,
+  Languages,
   Library,
   Package,
   Tag,
@@ -23,6 +24,14 @@ interface Props {
   /** 当前选中的标签；null 表示没按标签筛 */
   tag: string | null;
   onTag: (tag: string | null) => void;
+  /** 打开翻译任务面板 */
+  onOpenJobs: () => void;
+  /** 任务总数（含已完成）。0 时整行不出现——没有翻译过的用户看不到多余入口 */
+  jobTotal: number;
+  /** 还在跑（含暂停）的任务数。只在有活跃任务时显示徽标 */
+  jobActive: number;
+  /** worker 停机：徽标变成警示色，用户点进去才知道为什么不动了 */
+  jobHalted: boolean;
 }
 
 interface Item {
@@ -61,6 +70,10 @@ export default function Sidebar({
   tags,
   tag,
   onTag,
+  onOpenJobs,
+  jobTotal,
+  jobActive,
+  jobHalted,
 }: Props) {
   const renderItem = ({ key, label, icon: Icon }: Item) => (
     <button
@@ -109,6 +122,40 @@ export default function Sidebar({
       <section className="side-panel side-panel-grow" aria-label="按格式筛选">
         <div className="side-panel-scroll">{FORMATS.map(renderItem)}</div>
         <div className="side-panel-foot">
+          {/*
+            翻译任务不是分类，所以不参与 aria-current，也没有计数语义——
+            它是一条「去看队列」的入口，有任务时才出现。
+          */}
+          {/*
+            有任务就一直留着（含已完成的）：译文是在面板里读的，
+            跑完就把入口收走，等于用户再也打不开自己刚翻完的章节。
+          */}
+          {(jobTotal > 0 || jobHalted) && (
+            <button
+              className="sidebar-item"
+              onClick={onOpenJobs}
+              title={
+                jobHalted
+                  ? "翻译已停下"
+                  : jobActive > 0
+                    ? `翻译任务：${jobActive} 个在队列里`
+                    : "翻译任务"
+              }
+              data-halted={jobHalted || undefined}
+            >
+              <Languages size={20} strokeWidth={2} aria-hidden="true" />
+              <span className="sidebar-label">翻译任务</span>
+              {jobHalted ? (
+                <span className="sidebar-count" data-tone="danger">
+                  停
+                </span>
+              ) : jobActive > 0 ? (
+                <span className="sidebar-count" data-tone="accent">
+                  {jobActive}
+                </span>
+              ) : null}
+            </button>
+          )}
           <button className="sidebar-item" onClick={onAddFolder} title="添加书库目录">
             <Folder size={20} strokeWidth={2} aria-hidden="true" />
             <span className="sidebar-label">添加目录</span>

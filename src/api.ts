@@ -471,6 +471,22 @@ export interface WorkerStatus {
   message: string | null;
 }
 
+/**
+ * 一批的原文与译文。**单独一条命令取**——它可能是 1.8 MB，
+ * 不能跟着进度事件或任务列表一起传。
+ */
+export interface JobBatchText {
+  seq: number;
+  status: "pending" | "running" | "completed" | "failed";
+  chapter_ref: string | null;
+  block_index: number | null;
+  error_class: string | null;
+  last_error: string | null;
+  /** 原文与译文逐条对齐；未完成的批次 `translated` 为空数组 */
+  source: string[];
+  translated: string[];
+}
+
 export const jobApi = {
   create: (input: CreateJobInput) => invoke<CreateJobOutcome>("create_translation_job", { input }),
   get: (id: string) => invoke<JobDetail>("get_translation_job", { id }),
@@ -481,6 +497,8 @@ export const jobApi = {
     invoke<JobSummary>("act_on_translation_job", { id, action }),
   remove: (id: string) => invoke<JobDeleteOutcome>("delete_translation_job", { id }),
   worker: () => invoke<WorkerStatus>("get_translation_worker_status"),
+  /** 逐批原文与译文。只在打开「读译文」时调，不要放进列表刷新里 */
+  text: (id: string) => invoke<JobBatchText[]>("translation_job_text", { id }),
 };
 
 export const licenseApi = {

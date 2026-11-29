@@ -297,6 +297,20 @@
   color: var(--c-text-primary);
 }
 
+/*
+ * 窄屏顶栏：六个图标已经占满 393px，再加「翻译本章」会把书名挤成 9px。
+ *
+ * 让位的是「操作提示」——它和设置里的快捷键页是同一份内容，而翻译没有第二个入口。
+ * 用 :has() 只在翻译按钮真的存在时才隐藏（PDF / 漫画没有这个按钮，不受影响）；
+ * 内核不支持 :has() 时就维持七个图标，等比现在更差一点，但不会坏。
+ */
+@media (max-width: 480px) {
+  .reader-topbar:has(.reader-translate) .reader-toolbar-btn[aria-label="操作提示"],
+  .reader-topbar:has(.reader-translate) .reader-toolbar-btn[aria-label="快捷键提示"] {
+    display: none;
+  }
+}
+
 .reader-book-title {
   font-size: var(--fs-13);
   color: var(--c-text-primary);

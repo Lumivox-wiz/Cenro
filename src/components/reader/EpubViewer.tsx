@@ -4,6 +4,7 @@ import {
   Bookmark,
   Columns2,
   HelpCircle,
+  Languages,
   List,
   Rows3,
   Search,
@@ -11,7 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { annotationApi, epubApi, errorText, type Annotation } from "../../api";
+import { annotationApi, epubApi, errorText, type Annotation, type JobScope } from "../../api";
 import type { Book, EpubMeta, Progress } from "../../types";
 import type { Prefs } from "../../lib/prefs";
 import { sanitizeXhtml } from "../../lib/sanitize";
@@ -72,6 +73,12 @@ interface Props {
   onExit: () => void;
   onProgress: (progress: Progress) => void;
   onOpenSettings: () => void;
+  /** 把当前这一章排进翻译队列。段落由这里从 XHTML 抽好再交上去 */
+  onTranslateChapter?: (input: {
+    paragraphs: string[];
+    scope: JobScope;
+    chapterRef: string;
+  }) => void;
 }
 
 export default function EpubViewer({
@@ -80,6 +87,7 @@ export default function EpubViewer({
   onExit,
   onProgress,
   onOpenSettings,
+  onTranslateChapter,
 }: Props) {
   const [meta, setMeta] = useState<EpubMeta | null>(null);
   const [chapterIndex, setChapterIndex] = useState(0);
@@ -451,6 +459,37 @@ export default function EpubViewer({
     const percent = Math.round(((chapterIndex + chapterRatio) / Math.max(1, chapters.length)) * 100);
     return title ? `${title} · ${percent}%` : `第 ${chapterIndex + 1} 章 · ${percent}%`;
   }, [chapterIndex, chapterRatio, chapters]);
+
+  /**
+   * 翻译本章：从当前章的 XHTML 里抽正文块。
+   *
+   * 为什么在这里抽而不是让后端读一遍：这一章的字节已经在内存里（`html`），
+   * 再开一次 zip 只会把同一件事做两遍。选择器取的是「成段的容器」，
+   * 不用 `div`——EPUB 里 div 常用来做样式壳，取它会把整章当成一段。
+   */
+  const translateChapter = useCallback(() => {
+    const chapter = chapters[chapterIndex];
+    if (!onTranslateChapter || !chapter || !html.trim()) return;
+
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    const blocks = doc.querySelectorAll(
+      "p, li, blockquote, dd, dt, figcaption, pre, h1, h2, h3, h4, h5, h6",
+    );
+    const paragraphs: string[] = [];
+    blocks.forEach((el) => {
+      // 嵌套列表的 <li> 会把父项的文字再交一遍，跳过
+      if (el.parentElement?.closest("li, blockquote")) return;
+      const text = (el.textContent ?? "").replace(/\s+/g, " ").trim();
+      if (text) paragraphs.push(text);
+    });
+    if (paragraphs.length === 0) return;
+
+    onTranslateChapter({
+      paragraphs,
+      scope: { kind: "href", href: chapter.href },
+      chapterRef: `href:${chapter.href}`,
+    });
+  }, [onTranslateChapter, chapters, chapterIndex, html]);
 
   // ---------------- 划词标注 ----------------
   // 换章或翻页后旧脚注就没有对应关系了，直接收起
@@ -950,6 +989,17 @@ export default function EpubViewer({
         >
           <Search size={20} strokeWidth={2} />
         </button>
+
+        {onTranslateChapter && (
+          <button
+            className="reader-toolbar-btn reader-translate"
+            onClick={translateChapter}
+            aria-label="翻译本章"
+            title="翻译本章"
+          >
+            <Languages size={20} strokeWidth={2} />
+          </button>
+        )}
 
         <button
           className="reader-toolbar-btn"

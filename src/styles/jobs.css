@@ -1,0 +1,402 @@
+/*
+ * 翻译任务面板。
+ *
+ * 复用 .drawer / .glass / .drawer-head / .drawer-body：它和设置抽屉是同一类东西
+ * （从右侧滑出、材质一致、同一个焦点陷阱），另开一套只会让两处慢慢长歪。
+ * 这里只补「任务卡片」「进度条」「读译文」这三块自己的东西。
+ */
+
+.job-scrim {
+  position: fixed;
+  inset: 0;
+  background: var(--c-overlay);
+  z-index: var(--z-drawer);
+  animation: job-fade var(--dur-base) var(--ease-out);
+}
+
+@keyframes job-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.job-panel {
+  width: 400px;
+  /* 不用 100vw：vw 含滚动条宽度，窄屏上会让面板比可视区宽出十几像素，
+     表现出来就是右侧的状态标签与删除按钮被切掉 */
+  max-width: 100%;
+}
+
+.job-body {
+  gap: var(--sp-3);
+}
+
+/* ---------------- 停机横幅 ---------------- */
+
+.job-halt {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  padding: var(--sp-3);
+  border-radius: var(--r-card);
+  background: color-mix(in srgb, var(--c-warning) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--c-warning) 45%, transparent);
+}
+
+.job-halt strong {
+  font-size: var(--fs-13);
+  color: var(--c-warning);
+}
+
+.job-halt p {
+  margin: 0;
+  font-size: var(--fs-12);
+  line-height: 1.6;
+  color: var(--c-text-secondary);
+}
+
+.job-halt-hint {
+  color: var(--c-text-tertiary);
+}
+
+/* ---------------- 轻提示 ---------------- */
+
+.job-notice {
+  flex-shrink: 0;
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-card);
+  background: var(--c-bg-hover);
+  font-size: var(--fs-12);
+  line-height: 1.6;
+  color: var(--c-text-secondary);
+}
+
+/* ---------------- 空态 ---------------- */
+
+.job-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-12) var(--sp-6);
+  text-align: center;
+  color: var(--c-text-tertiary);
+}
+
+.job-empty p {
+  margin: 0;
+  font-size: var(--fs-14);
+  color: var(--c-text-secondary);
+}
+
+.job-empty span {
+  font-size: var(--fs-12);
+  line-height: 1.7;
+  max-width: 26em;
+}
+
+/* ---------------- 任务列表 ---------------- */
+
+.job-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  /* 列向 flex 的子项默认 min-width:auto，长标题会把卡片撑出面板 */
+  min-width: 0;
+}
+
+.job-card {
+  flex-shrink: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-3);
+  border-radius: var(--r-card);
+  background: var(--c-bg-surface);
+  border: 1px solid var(--c-border-subtle);
+}
+
+.job-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  /* 书名很长时让状态标签换到第二行，而不是把整行推出可视区 */
+  flex-wrap: wrap;
+}
+
+.job-card-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.job-book {
+  font-size: var(--fs-13);
+  font-weight: 600;
+  color: var(--c-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.job-scope {
+  font-size: var(--fs-11);
+  color: var(--c-text-tertiary);
+}
+
+/* 状态标签：颜色只区分「在跑 / 停了 / 出错 / 完成」，不做彩虹 */
+.job-chip {
+  flex-shrink: 0;
+  padding: 2px var(--sp-2);
+  border-radius: 999px;
+  font-size: var(--fs-11);
+  line-height: 1.5;
+  white-space: nowrap;
+  background: var(--c-bg-hover);
+  color: var(--c-text-secondary);
+}
+
+.job-chip[data-status="running"] {
+  background: var(--c-accent-subtle);
+  color: var(--c-accent-text);
+}
+
+.job-chip[data-status="completed"] {
+  background: color-mix(in srgb, var(--c-success) 16%, transparent);
+  color: var(--c-success);
+}
+
+.job-chip[data-status="failed"] {
+  background: color-mix(in srgb, var(--c-danger) 16%, transparent);
+  color: var(--c-danger);
+}
+
+.job-chip[data-status="paused"] {
+  background: color-mix(in srgb, var(--c-warning) 16%, transparent);
+  color: var(--c-warning);
+}
+
+/* ---------------- 进度条 ---------------- */
+
+.job-meter {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--c-bg-active);
+  overflow: hidden;
+}
+
+.job-meter > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--c-accent);
+  /* 一批一批地跳：与其做插值，不如让「又好了 1 批」看得见 */
+  transition: width var(--dur-base) var(--ease-out);
+}
+
+.job-card[data-status="completed"] .job-meter > span {
+  background: var(--c-success);
+}
+
+.job-card[data-status="failed"] .job-meter > span {
+  background: var(--c-danger);
+}
+
+.job-card[data-status="paused"] .job-meter > span,
+.job-card[data-status="cancelled"] .job-meter > span {
+  background: var(--c-text-disabled);
+}
+
+.job-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  font-size: var(--fs-11);
+  color: var(--c-text-tertiary);
+}
+
+.job-failed {
+  color: var(--c-danger);
+}
+
+.job-live {
+  color: var(--c-accent-text);
+}
+
+.job-error {
+  margin: 0;
+  font-size: var(--fs-11);
+  line-height: 1.6;
+  color: var(--c-text-tertiary);
+  /* 长错误最多两行：它只是解释，不是主体 */
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.job-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1);
+}
+
+.job-actions .btn {
+  height: 28px;
+  padding: 0 var(--sp-2);
+  font-size: var(--fs-12);
+}
+
+.job-danger {
+  color: var(--c-danger);
+  margin-left: auto;
+}
+
+.job-spin {
+  animation: job-spin 0.9s linear infinite;
+  color: var(--c-text-tertiary);
+}
+
+@keyframes job-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ---------------- 读译文 ---------------- */
+
+.job-back {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  height: var(--sp-6);
+  padding: 0 var(--sp-2);
+  margin-left: calc(var(--sp-2) * -1);
+  border-radius: var(--r-btn);
+  font-size: var(--fs-13);
+  color: var(--c-text-secondary);
+}
+
+.job-back:hover {
+  background: var(--c-bg-hover);
+  color: var(--c-text-primary);
+}
+
+.job-reading {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+}
+
+.job-reading-meta {
+  position: sticky;
+  /* 贴住抽屉内容区的上沿：滚正文时书名与「对照原文」始终在 */
+  top: calc(var(--sp-4) * -1);
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: var(--sp-2) 0;
+  margin-top: calc(var(--sp-2) * -1);
+  font-size: var(--fs-12);
+  color: var(--c-text-tertiary);
+  /* 抽屉是玻璃，这里只能用它的实心档：用 --c-bg-surface 会在玻璃上多出一条色带 */
+  background: var(--glass-bg-fallback);
+}
+
+.job-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.job-batch {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+
+.job-batch + .job-batch {
+  padding-top: var(--sp-3);
+  border-top: 1px dashed var(--c-border-subtle);
+}
+
+.job-pair {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+
+.job-target {
+  margin: 0;
+  font-size: var(--fs-14);
+  line-height: 1.85;
+  color: var(--c-text-primary);
+}
+
+.job-source {
+  margin: 0;
+  font-size: var(--fs-12);
+  line-height: 1.7;
+  color: var(--c-text-tertiary);
+}
+
+.job-batch-note {
+  margin: 0;
+  font-size: var(--fs-12);
+  line-height: 1.7;
+  color: var(--c-text-tertiary);
+}
+
+/* 失败批次单独做成一块「提示」，不然它会读成正文的下一句 */
+.job-batch[data-status="failed"] .job-batch-note {
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-card);
+  color: var(--c-danger);
+  background: color-mix(in srgb, var(--c-danger) 10%, transparent);
+}
+
+.job-reading-foot {
+  margin: 0;
+  padding-top: var(--sp-2);
+  font-size: var(--fs-11);
+  color: var(--c-text-tertiary);
+}
+
+/* ---------------- 窄屏 ---------------- */
+
+@media (max-width: 640px) {
+  .job-panel {
+    width: 100%;
+  }
+}
+
+/* ---------------- 侧栏入口 ---------------- */
+
+.sidebar-item[data-halted] .sidebar-label {
+  color: var(--c-warning);
+}
+
+.sidebar-count[data-tone="accent"] {
+  color: var(--c-accent-text);
+  opacity: 1;
+}
+
+.sidebar-count[data-tone="danger"] {
+  color: var(--c-danger);
+  opacity: 1;
+}

@@ -130,6 +130,10 @@ impl JobStatus {
     /// 与 `db.rs` 里的 `WHERE status IN ('queued','running','paused')` **必须一致**：
     /// 这里漏一个，同一配置就会多出第二个活跃任务；多一个，用户的第二个目标语言会被挡。
     /// `active_statuses_match_unique_index` 那条测试直接读 `sqlite_master` 对账。
+    ///
+    /// 运行时不调它：worker 与命令层的筛选都写在 SQL 里（`status IN (...)`），
+    /// 在这里再判一次等于第二份真相。留作测试的参照物。
+    #[allow(dead_code)]
     pub fn is_active(self) -> bool {
         matches!(
             self,
@@ -138,6 +142,10 @@ impl JobStatus {
     }
 
     /// 终态：worker 不会再自己动它。注意 `failed` 仍是终态——但它有一个用户出口（重试）。
+    ///
+    /// 同 [`JobStatus::is_active`]：运行时判定在 SQL 与 worker 的条件 UPDATE 里，
+    /// 这里留给测试与将来可能的状态矩阵。
+    #[allow(dead_code)]
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
@@ -844,6 +852,79 @@ pub fn create(conn: &Connection, leases: &Leases, input: CreateInput) -> Result<
         created: true,
         cancelling: false,
     })
+}
+
+/// 一个批次的原文与译文。**单独一条命令取**，不塞进 `JobDetail`：
+/// 一章 15 批的文本合起来是几百 KB 到 1.8 MB，跟着列表/进度一起传会让
+/// 每次进度事件都变成一次大传输。
+#[derive(Debug, Clone, Serialize)]
+pub struct BatchText {
+    pub seq: i64,
+    pub status: String,
+    pub chapter_ref: Option<String>,
+    pub block_index: Option<i64>,
+    pub error_class: Option<String>,
+    pub last_error: Option<String>,
+    /// 与译文逐条对齐；未完成的批次译文为空数组
+    pub source: Vec<String>,
+    pub translated: Vec<String>,
+}
+
+/// 取一个任务所有批次的文本（按 seq 升序）。
+///
+/// 解析失败的行给空数组而不是整条报错：库里存的是当初写入的 JSON，
+/// 真坏了也应当让别的批次照常读出来，而不是整本书的译文一起打不开。
+pub fn job_text(conn: &Connection, job_id: &str) -> Result<Vec<BatchText>> {
+    // 不存在要报错，而不是返回空列表（前端会显示成「还没有译文」）
+    read_status(conn, job_id)?;
+
+    let mut stmt = conn.prepare(
+        "SELECT seq, status, chapter_ref, block_index, error_class, last_error,
+                source_text, translated_text
+           FROM translation_job_batches WHERE job_id = ?1 ORDER BY seq",
+    )?;
+    let rows = stmt.query_map(params![job_id], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<i64>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, Option<String>>(7)?,
+        ))
+    })?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let (seq, status, chapter_ref, block_index, error_class, last_error, source, translated) =
+            row?;
+        out.push(BatchText {
+            seq,
+            status,
+            chapter_ref,
+            block_index,
+            error_class,
+            last_error,
+            source: lenient_array(&source),
+            translated: translated.as_deref().map(lenient_array).unwrap_or_default(),
+        });
+    }
+    Ok(out)
+}
+
+fn lenient_array(raw: &str) -> Vec<String> {
+    match serde_json::from_str::<Vec<serde_json::Value>>(raw) {
+        Ok(items) => items
+            .into_iter()
+            .map(|v| match v {
+                serde_json::Value::String(s) => s,
+                other => other.to_string(),
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    }
 }
 
 pub fn get(conn: &Connection, id: &str) -> Result<JobDetail> {
@@ -2161,6 +2242,35 @@ mod tests {
         assert!(rt.wait_since(generation, std::time::Duration::from_secs(5)));
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
         handle.join().unwrap();
+    }
+
+    /* ---------------- 读译文（P1.4） ---------------- */
+
+    #[test]
+    fn job_text_returns_pairs_in_seq_order() {
+        let conn = conn_with_book("b1");
+        add_job(&conn, "j1", "b1", JobStatus::Completed, "h1");
+        seed_batch(&conn, "j1", 0, "completed", 1);
+        seed_batch(&conn, "j1", 1, "failed", 3);
+        conn.execute(
+            "UPDATE translation_job_batches
+                SET translated_text = '[\"译文甲\",\"译文乙\"]'
+              WHERE job_id = 'j1' AND seq = 0",
+            [],
+        )
+        .unwrap();
+
+        let rows = job_text(&conn, "j1").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].seq, 0);
+        assert_eq!(rows[0].source, vec!["原文".to_string()]);
+        assert_eq!(
+            rows[0].translated,
+            vec!["译文甲".to_string(), "译文乙".to_string()]
+        );
+        // 没译出来的批次给空数组，前端据此显示「这一批没翻出来」
+        assert_eq!(rows[1].translated.len(), 0);
+        assert_eq!(rows[1].error_class.as_deref(), None);
     }
 
     /* ---------------- 启动恢复（P1.2.4） ---------------- */
