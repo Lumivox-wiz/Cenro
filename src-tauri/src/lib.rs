@@ -22,6 +22,7 @@ mod xlsx;
 mod db;
 mod error;
 mod models;
+mod jobs;
 mod ocr;
 mod rtf;
 mod search;

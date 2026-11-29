@@ -49,7 +49,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Kind::Bubble => "bubble",
             Kind::Prose => "prose",
@@ -72,7 +72,7 @@ pub enum Mode {
 }
 
 impl Mode {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Mode::Literal => "literal",
             Mode::Fluent => "fluent",
@@ -110,18 +110,144 @@ pub struct TranslateOutcome {
     pub batches: usize,
 }
 
-/// 从端点里取一个稳定的「来源标识」写进缓存键。
+/// 缓存里服务身份用的命名空间前缀。
 ///
-/// 用 host（含端口）而不是整条 URL：路径尾部写不写斜杠不该算两个来源。
-/// 同一个端点换了模型仍是同一来源——这是有意的，模型换了译文质量变了，
-/// 但那是用户自己的选择；真要区分可以把 model 也拼进来。
-pub fn provider_id(endpoint: &str) -> String {
-    let rest = endpoint
-        .split_once("://")
-        .map(|(_, r)| r)
-        .unwrap_or(endpoint);
-    let host = rest.split('/').next().unwrap_or(rest);
-    format!("openai:{host}")
+/// **改 `endpoint_key` 的规范化规则、或改身份里包含哪些部分，就要换它**（`ep1` → `ep2`）。
+/// 换掉之后旧行一条都命不中——这正是想要的：旧行是按另一套规则算出来的，
+/// 拿它当新规则的结果用，只在「规则恰好等价」时才正确，而那种巧合不值得赌。
+const CACHE_NS: &str = "ep1";
+
+/// 端点的**完整身份**：`scheme://host[:port]` + 路径 + 有效 query。
+///
+/// 路径必须参与身份。同一个 `host:port` 下挂多个服务是常见形态（网关按路径分流、
+/// nginx 多 location、内网跳板）。把它们认成同一个来源有两个后果，都不是「少命中」：
+///
+/// 1. **缓存串译文**：A 服务翻过的段落，切到 B 服务后直接命中 A 的结果，根本没问 B。
+///    用户以为换了个模型，看到的还是旧模型的输出；
+/// 2. **任务被误判为重复**：`config_hash` 里带着它，`create` 会返回「已有任务」。
+///
+/// **唯一原则：身份相同 ⇔ 实际请求相同。** 所以这里不自己写解析，直接用
+/// `reqwest::Url`——`post()` 里 `client.post(cfg.endpoint.trim())` 走的就是它。
+/// 同一个解析器保证「算身份」和「发请求」对同一个字符串的理解完全一致：
+///
+/// | 输入差异 | 请求是否相同 | 身份 |
+/// |---|---|---|
+/// | `HTTP://Host/v1` vs `http://host/v1` | 相同（Url 归一 scheme/host 大小写） | **相同** |
+/// | `http://host:80/v1` vs `http://host/v1` | 相同（默认端口被省掉） | **相同** |
+/// | `http://host` vs `http://host/` | 相同（都发 `POST /`） | **相同** |
+/// | `http://host/v1/a/../b` vs `http://host/v1/b` | 相同（Url 解析掉 `.`/`..`） | **相同** |
+/// | `http://host/v1/` vs `http://host/v1` | **不同**（服务端可能 404 或路由到别处） | **不同** |
+/// | `?a=1&b=2` vs `?b=2&a=1` | 不同（顺序原样发出） | **不同** |
+/// | `#frag` 不同 | 相同（fragment 不发） | **相同** |
+/// | `?key=A` vs `?key=B` | 不同（认证不同） | **相同**（见下） |
+///
+/// 前四行是「归一化到请求真实形态」，后两行是「宁可少复用，也不合并两个真实请求」。
+/// 上一版会去掉尾部 `/`，那等于把两个可能不同的请求算成一个——服务端既然可能区别对待，
+/// 就不该由我们替它决定「这俩一样」。
+///
+/// **唯一的例外是凭据**：`?key=` / `?token=` / `?secret=` 整对丢掉（[`is_sensitive_param`]）。
+/// 理由是把 Key 写进缓存键等于把密码落库；代价是「两把 Key 指向不同租户/部署」的服务
+/// 会共用缓存。这是**写进文档的假设**：Key 只承担认证。真按 Key 分租户的服务，
+/// 必须把租户信息放进路径或非敏感 query（`?deployment=`），否则缓存隔离不了。
+///
+/// query 里**不排序**：重复参数（`?model=a&model=b`）在服务端的解释依赖顺序，
+/// 排序会把两个可能不同的请求算成一个。顺序原样保留。
+pub fn endpoint_key(endpoint: &str) -> String {
+    let raw = endpoint.trim();
+    // 没写 scheme 的端点按 http 补：用户填 `127.0.0.1:5001/v1/...` 很常见。
+    // 不能先直接 parse——`localhost:5001/v1` 会被当成 scheme=localhost 的怪东西。
+    let candidate = if raw.contains("://") {
+        raw.to_string()
+    } else {
+        format!("http://{raw}")
+    };
+
+    let Ok(url) = reqwest::Url::parse(&candidate) else {
+        // 解析不了（`http://` 之类）：原样当身份。这种端点发请求也会失败，
+        // 身份只要稳定、不撞别人就够了。
+        return raw.split('#').next().unwrap_or(raw).to_string();
+    };
+
+    // `as_str()` 已经是请求会用的形态（大小写、默认端口、空路径、`.`/`..` 都归好了）
+    let full = url.as_str();
+    let no_frag = full.split('#').next().unwrap_or(full);
+
+    match no_frag.split_once('?') {
+        Some((base, query)) => match normalize_query(query) {
+            Some(q) => format!("{base}?{q}"),
+            None => base.to_string(),
+        },
+        None => no_frag.to_string(),
+    }
+}
+
+/// 缓存键里的服务身份。**与 `jobs::config_hash` 用的是同一套规则**，
+/// 两边不一致就会重新出现「任务认成两个、缓存认成一个」的老问题。
+///
+/// 带命名空间前缀 `ep1|` 是有意的：1.1 及以前写进 `translation_cache.provider` 的是
+/// `openai:<host>`（丢路径）。前缀保证旧行一条都命中不了——**不把旧的不完整身份
+/// 猜成某个具体路径**，宁可让它失效。旧行留着不删（清理是另一件事，见设置页的「清缓存」）。
+pub fn cache_provider(endpoint: &str) -> String {
+    format!("{CACHE_NS}|{}", endpoint_key(endpoint))
+}
+
+/// query 里哪些参数是凭据。命中就整对丢弃——**连值一起丢**，不能只删名字。
+///
+/// 判据是「名字本身说明它是凭据」，不是「值看起来像随机串」：
+/// 后者会误伤 `?model=qwen2.5:7b` 这类合法路由参数。
+fn is_sensitive_param(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    const EXACT: [&str; 12] = [
+        "key",
+        "api_key",
+        "apikey",
+        "api-key",
+        "token",
+        "access_token",
+        "auth",
+        "authorization",
+        "password",
+        "passwd",
+        "secret",
+        "sig",
+    ];
+    if EXACT.contains(&n.as_str()) {
+        return true;
+    }
+    // 变体：x-api-key / client_secret / refresh_token / api_signature / db-password
+    [
+        "_key",
+        "-key",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "_sig",
+        "-sig",
+        "signature",
+    ]
+    .iter()
+    .any(|suffix| n.ends_with(suffix))
+}
+
+/// 去掉敏感参数，**保持原有顺序**。返回 `None` 表示「筛完什么都不剩」，调用方据此不加 `?`。
+///
+/// 不排序：`?model=a&model=b` 这种重复参数，服务端取第一个还是最后一个由实现决定，
+/// 排序会把两个可能不同的请求算成同一个身份——又是一次「错命中换少命中」。
+/// 顺序不同但语义相同的端点确实拿不到同一份缓存，代价是重翻一次，不产生错误结果。
+fn normalize_query(query: &str) -> Option<String> {
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .filter(|pair| {
+            let name = pair.split('=').next().unwrap_or(pair);
+            !is_sensitive_param(name)
+        })
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    Some(kept.join("&"))
 }
 
 fn hash_text(text: &str) -> String {
@@ -145,7 +271,9 @@ pub fn translate_cached(
     cfg: &TranslateConfig,
     texts: &[String],
 ) -> Result<TranslateOutcome> {
-    let provider = provider_id(&cfg.endpoint);
+    // 读写用同一个身份函数：换成完整端点身份（`ep1|<scheme://host/path?query>`），
+    // 路径不同的两个服务不再共用缓存。旧行（`openai:<host>`）从此一条都命中不了。
+    let provider = cache_provider(&cfg.endpoint);
     let kind = cfg.kind.as_str();
     let mode = cfg.mode.as_str();
     let mut out: Vec<Option<String>> = vec![None; texts.len()];
@@ -457,17 +585,155 @@ mod tests {
         }
     }
 
+    /// `endpoint_key` 的核心职责：**路径参与身份**。
+    /// 同一个 host:port 下挂两个服务（网关按路径分流）不是假想形态，
+    /// 把它们的任务合成一个、缓存合到一处，是两件都会出错的事。
     #[test]
-    fn provider_id_is_host_only() {
+    fn endpoint_key_keeps_path() {
         assert_eq!(
-            provider_id("http://127.0.0.1:5001/v1/chat/completions"),
-            "openai:127.0.0.1:5001"
+            endpoint_key("http://127.0.0.1:5001/v1/chat/completions"),
+            "http://127.0.0.1:5001/v1/chat/completions"
         );
-        // 尾斜杠、路径不同不该算两个来源
+        // 尾斜杠**保留为差异**：服务端可能把它路由到别处或直接 404，
+        // 我们不能替它判断「这俩一样」——这是上一版写错的地方
+        assert_ne!(
+            endpoint_key("http://127.0.0.1:5001/v1/chat/completions/"),
+            endpoint_key("http://127.0.0.1:5001/v1/chat/completions")
+        );
+        // 但 fragment 与凭据参数不影响身份
         assert_eq!(
-            provider_id("http://127.0.0.1:5001/v1/chat/completions/"),
-            provider_id("http://127.0.0.1:5001")
+            endpoint_key("http://127.0.0.1:5001/v1/chat/completions?key=sk-secret#x"),
+            endpoint_key("http://127.0.0.1:5001/v1/chat/completions")
         );
+        // scheme 与 host 大小写不敏感
+        assert_eq!(
+            endpoint_key("HTTP://LocalHost:5001/v1"),
+            endpoint_key("http://localhost:5001/v1")
+        );
+        // 路径大小写敏感：两个不同接口不能并成一个
+        assert_ne!(
+            endpoint_key("http://h:1/V1/chat"),
+            endpoint_key("http://h:1/v1/chat")
+        );
+        // 同 host 不同路径 = 两个服务
+        assert_ne!(
+            endpoint_key("http://localhost:5000/service-a/v1/chat/completions"),
+            endpoint_key("http://localhost:5000/service-b/v1/chat/completions")
+        );
+        // 无路径与根路径归一
+        assert_eq!(
+            endpoint_key("http://127.0.0.1:5001"),
+            "http://127.0.0.1:5001/"
+        );
+        assert_eq!(
+            endpoint_key("http://127.0.0.1:5001/"),
+            "http://127.0.0.1:5001/"
+        );
+        // 漏写 scheme 按 http 计（用户填 127.0.0.1:5001/v1 很常见）
+        assert_eq!(
+            endpoint_key("127.0.0.1:5001/v1"),
+            endpoint_key("http://127.0.0.1:5001/v1")
+        );
+    }
+
+    /// query 不能一刀切。`api-version` / `model` 这类是**路由**：
+    /// 丢掉它们，两个不同的入口会被算成一个，缓存又开始串。
+    #[test]
+    fn endpoint_key_keeps_routing_query_params() {
+        assert_eq!(
+            endpoint_key("https://x.openai.azure.com/openai/deployments/d1/chat/completions?api-version=2024-10-21"),
+            "https://x.openai.azure.com/openai/deployments/d1/chat/completions?api-version=2024-10-21"
+        );
+        assert_ne!(
+            endpoint_key("http://gw:4000/v1/chat/completions?model=a"),
+            endpoint_key("http://gw:4000/v1/chat/completions?model=b")
+        );
+        // 重复参数（如 `?model=a&model=b`）的语义由服务端决定，所以顺序不同**不合并**：
+        // 宁可少复用一次缓存，也不能把两个可能不同的请求算成一个
+        assert_ne!(
+            endpoint_key("http://gw:4000/v1?model=a&group=x"),
+            endpoint_key("http://gw:4000/v1?group=x&model=a")
+        );
+    }
+
+    /// 身份必须与**实际发出的请求**等价：同一个解析器（`reqwest::Url`）算出来的字符串，
+    /// 才谈得上「身份相同 ⇔ 请求相同」。这条测试直接和 `Url::as_str()` 对照，
+    /// 防止以后有人给 `endpoint_key` 加一条「看着合理、实际改了请求语义」的归一化。
+    #[test]
+    fn endpoint_key_mirrors_request_url() {
+        for raw in [
+            "http://127.0.0.1:5001/v1/chat/completions",
+            "HTTP://LocalHost:5001/v1/chat/completions",
+            "http://127.0.0.1:80/v1",
+            "http://127.0.0.1:5001",
+            "http://127.0.0.1:5001/",
+            "http://127.0.0.1:5001/v1/a/../b",
+            "http://127.0.0.1:5001/v1/%7Euser",
+        ] {
+            let sent = reqwest::Url::parse(raw).unwrap();
+            assert_eq!(
+                endpoint_key(raw),
+                sent.as_str(),
+                "{raw} 的身份必须等于实际请求的 URL"
+            );
+        }
+
+        // 默认端口与大小写：请求确实相同，身份也必须相同
+        assert_eq!(
+            endpoint_key("http://host:80/v1"),
+            endpoint_key("http://HOST/v1")
+        );
+        // `.` / `..` 会被解析掉，请求因此相同
+        assert_eq!(
+            endpoint_key("http://host/v1/a/../b"),
+            endpoint_key("http://host/v1/b")
+        );
+        // `%7E` 不会被解码成 `~`：两串在线上确实是不同的请求目标，
+        // 服务端多数会解码成同一个资源，但那是服务端的判断，不由我们替他合并
+        assert_ne!(
+            endpoint_key("http://host/v1/%7Euser"),
+            endpoint_key("http://host/v1/~user")
+        );
+    }
+
+    /// 凭据类参数**整对**丢掉：留在缓存键里就是把 Key 写进数据库。
+    #[test]
+    fn endpoint_key_drops_credential_params() {
+        let plain = endpoint_key("http://gw:4000/v1/chat");
+        for q in [
+            "key=sk-123",
+            "api_key=sk-123",
+            "api-key=sk-123",
+            "access_token=abc",
+            "token=abc",
+            "client_secret=abc",
+            "x-api-key=abc",
+            "sig=deadbeef",
+            "api_signature=deadbeef",
+            "password=hunter2",
+        ] {
+            let with = endpoint_key(&format!("http://gw:4000/v1/chat?{q}"));
+            assert_eq!(with, plain, "凭据参数 {q} 不该进入身份");
+            assert!(!with.contains("sk-123") && !with.contains("hunter2"));
+        }
+        // 只剩凭据参数时，不能留下一个空 '?'
+        assert!(!endpoint_key("http://gw:4000/v1?key=x").ends_with('?'));
+    }
+
+    /// 缓存身份必须与端点走同一套规则，并带命名空间前缀。
+    /// 前缀让 1.1 以前那批 `openai:<host>` 的行一条都命中不了——
+    /// **宁可失效，也不把旧的不完整身份猜成某个具体路径**。
+    #[test]
+    fn cache_provider_separates_paths_and_versions_the_namespace() {
+        let a = cache_provider("http://localhost:5000/service-a/v1/chat/completions");
+        let b = cache_provider("http://localhost:5000/service-b/v1/chat/completions");
+        assert_ne!(a, b);
+        assert!(
+            a.starts_with("ep1|http://"),
+            "身份要能被 SQL 一眼看出是哪套规则算的"
+        );
+        // 旧格式永远不相等（这是「不做迁移」的依据）
+        assert_ne!(a, format!("openai:{}", "localhost:5000"));
     }
 
     #[test]
@@ -482,7 +748,7 @@ mod tests {
             "INSERT INTO translation_cache
                (src_hash, src_lang, tgt_lang, provider, prompt_version, target, created_at)
              VALUES (?1, '', ?2, ?3, ?4, 'hello', 0)",
-            rusqlite::params![key, c.target, provider_id(&c.endpoint), PROMPT_VERSION],
+            rusqlite::params![key, c.target, cache_provider(&c.endpoint), PROMPT_VERSION],
         )
         .unwrap();
 
@@ -495,6 +761,117 @@ mod tests {
         assert_eq!(got.texts, vec!["hello"]);
     }
 
+    /// **这轮修正的核心**：同 host:port、不同路径的两个服务不能共用缓存。
+    ///
+    /// 用 1 端口（必然没人监听）做「死端点」：A 的译文预置进库，
+    /// 用 B 去取必须走到网络并失败——如果它命中了 A 的译文，说明路径没进身份，
+    /// 用户会在 B 上看到 A 的输出而毫不知情。
+    #[test]
+    fn cache_never_crosses_endpoint_paths() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init(&conn).unwrap();
+
+        let a = cfg("http://127.0.0.1:1/service-a/v1/chat/completions");
+        let b = cfg("http://127.0.0.1:1/service-b/v1/chat/completions");
+
+        conn.execute(
+            "INSERT INTO translation_cache
+               (src_hash, src_lang, tgt_lang, provider, prompt_version, target, created_at)
+             VALUES (?1, '', ?2, ?3, ?4, 'A 的译文', 0)",
+            rusqlite::params![
+                hash_text("你好"),
+                a.target,
+                cache_provider(&a.endpoint),
+                PROMPT_VERSION
+            ],
+        )
+        .unwrap();
+
+        // A 命中（不发请求）
+        assert_eq!(
+            translate_cached(&conn, &a, &["你好".into()]).unwrap().texts,
+            vec!["A 的译文"]
+        );
+        // B 不命中 → 去连 1 端口 → 报错。**绝不能返回 A 的译文**
+        assert!(
+            translate_cached(&conn, &b, &["你好".into()]).is_err(),
+            "不同路径的服务共用了缓存，用户会看到另一个服务的译文"
+        );
+    }
+
+    /// 1.1 及以前写进 `translation_cache.provider` 的是 `openai:<host>`（丢路径）。
+    /// 新身份带 `ep1|` 前缀，旧行一条都命中不了——**不猜它是哪个路径的**。
+    /// 旧行保留不删（清缓存是用户主动的动作，不该被升级顺手做掉）。
+    #[test]
+    fn legacy_host_only_cache_rows_are_never_reused() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init(&conn).unwrap();
+        let c = cfg("http://127.0.0.1:1/v1/chat/completions");
+
+        conn.execute(
+            "INSERT INTO translation_cache
+               (src_hash, src_lang, tgt_lang, provider, prompt_version, target, created_at)
+             VALUES (?1, '', ?2, 'openai:127.0.0.1:1', ?3, '旧译文', 0)",
+            rusqlite::params![hash_text("你好"), c.target, PROMPT_VERSION],
+        )
+        .unwrap();
+
+        assert!(
+            translate_cached(&conn, &c, &["你好".into()]).is_err(),
+            "旧的不完整身份不能命中"
+        );
+        let left: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM translation_cache WHERE provider = 'openai:127.0.0.1:1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 1, "旧行留着，清理是用户的动作");
+    }
+
+    /// Key 只影响请求头，不影响「这是哪个服务的哪段译文」。
+    /// 反过来（把 Key 拼进缓存身份）等于把密码写进库，而且每次换 Key 都白翻一遍。
+    #[test]
+    fn api_key_is_not_part_of_cache_identity() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init(&conn).unwrap();
+
+        let mut a = cfg("http://127.0.0.1:1/v1/chat/completions");
+        a.api_key = "sk-first".into();
+        let mut b = cfg("http://127.0.0.1:1/v1/chat/completions");
+        b.api_key = "sk-second".into();
+
+        assert_eq!(cache_provider(&a.endpoint), cache_provider(&b.endpoint));
+
+        conn.execute(
+            "INSERT INTO translation_cache
+               (src_hash, src_lang, tgt_lang, provider, prompt_version, target, created_at)
+             VALUES (?1, '', ?2, ?3, ?4, '译文', 0)",
+            rusqlite::params![
+                hash_text("你好"),
+                a.target,
+                cache_provider(&a.endpoint),
+                PROMPT_VERSION
+            ],
+        )
+        .unwrap();
+
+        // 换了 Key 仍然命中同一段译文（且库里没有出现 Key 的任何片段）
+        assert_eq!(
+            translate_cached(&conn, &b, &["你好".into()]).unwrap().texts,
+            vec!["译文"]
+        );
+        let leaked: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM translation_cache WHERE provider LIKE '%sk-%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leaked, 0);
+    }
+
     #[test]
     fn prompt_version_participates_in_key() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
@@ -504,7 +881,7 @@ mod tests {
             "INSERT INTO translation_cache
                (src_hash, src_lang, tgt_lang, provider, prompt_version, target, created_at)
              VALUES (?1, '', ?2, ?3, 0, 'old', 0)",
-            rusqlite::params![hash_text("你好"), c.target, provider_id(&c.endpoint)],
+            rusqlite::params![hash_text("你好"), c.target, cache_provider(&c.endpoint)],
         )
         .unwrap();
 
@@ -563,7 +940,7 @@ mod tests {
             rusqlite::params![
                 hash_text("你好"),
                 c.target,
-                provider_id(&c.endpoint),
+                cache_provider(&c.endpoint),
                 PROMPT_VERSION
             ],
         )
@@ -594,7 +971,7 @@ mod tests {
             rusqlite::params![
                 hash_text("你好"),
                 c.target,
-                provider_id(&c.endpoint),
+                cache_provider(&c.endpoint),
                 PROMPT_VERSION
             ],
         )

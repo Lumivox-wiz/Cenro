@@ -120,6 +120,63 @@ CREATE TABLE IF NOT EXISTS library_roots (
   path     TEXT NOT NULL UNIQUE,
   added_at INTEGER NOT NULL
 );
+
+-- 翻译任务：一本书的「翻译某个范围」= 一行。
+--
+-- 与 translation_cache 的分工：任务是资产（用户等了两小时的译文不能因为点了一次
+-- 清理缓存就没了），缓存是加速层（随时可清）。两者不互相引用，也不共享生命周期。
+--
+-- deleted_at 是墓碑：worker 可能正在网络请求里，删行会让它回来写进一个不存在的任务，
+-- 所以运行中的任务只置墓碑，由 worker 在批次边界自己删自己（设计文档 5.1.1）。
+CREATE TABLE IF NOT EXISTS translation_jobs (
+  id             TEXT PRIMARY KEY,           -- uuid v4
+  book_id        TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+  task_type      TEXT NOT NULL,              -- novel / epub / doc / pdf / manga
+  status         TEXT NOT NULL,              -- queued / running / paused / completed / failed / cancelled
+  scope_key      TEXT NOT NULL,              -- 'all' | 'ch:12-34' | 'href:OEBPS/text/c3.xhtml'
+  config_hash    TEXT NOT NULL,              -- 规范化配置的哈希（jobs::config_hash），进唯一索引
+  config_json    TEXT NOT NULL,              -- TranslateConfig 快照，**不含 api_key**
+  prompt_version INTEGER NOT NULL,           -- 冗余出来便于按版本筛选与作废
+  total_batches  INTEGER NOT NULL,           -- 创建时算定，之后不再变
+  created_at     INTEGER NOT NULL,
+  updated_at     INTEGER NOT NULL,
+  started_at     INTEGER,
+  finished_at    INTEGER,
+  last_error     TEXT,
+  error_class    TEXT,                       -- retryable / rate_limited / fatal / io
+  deleted_at     INTEGER                     -- 墓碑：非空表示已请求删除、等待 worker 收尾
+);
+
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON translation_jobs(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_book   ON translation_jobs(book_id, created_at DESC);
+
+-- 同一本书、同一范围、**同一配置**，同时只能有一个活跃任务。
+-- config_hash 不能省：否则「日译中」跑到一半想再开「日译英」会被无理由挡住。
+-- 墓碑任务仍占着这一格（status 还是 running），由 create 前的清扫按租约处理（5.1.1）。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_active
+  ON translation_jobs(book_id, task_type, scope_key, config_hash)
+  WHERE status IN ('queued', 'running', 'paused');
+
+-- 批次：任务按 CHUNK 切开的一段。存原文是为了断点续跑与导出——
+-- 缓存可能被清，任务不能因此失去「翻的是哪一段」。
+CREATE TABLE IF NOT EXISTS translation_job_batches (
+  job_id          TEXT NOT NULL REFERENCES translation_jobs(id) ON DELETE CASCADE,
+  seq             INTEGER NOT NULL,          -- 执行顺序，0 起
+  status          TEXT NOT NULL,             -- pending / running / completed / failed
+  chapter_ref     TEXT,                      -- 'href:...' 或 'txt:12000-18400'，导出定位用
+  block_index     INTEGER,                   -- 该批在本章内的起始块序号，导出时按它插译文
+  source_hash     TEXT NOT NULL,             -- 整批原文的 sha256 前 16 位
+  source_text     TEXT NOT NULL,             -- 整批原文（JSON 数组，与请求体同形）
+  translated_text TEXT,                      -- 整批译文（JSON 数组，与 source_text 等长）
+  attempts        INTEGER NOT NULL DEFAULT 0,   -- 已计入的请求次数（0..3），发请求前自增（6.2）
+  manual_retries  INTEGER NOT NULL DEFAULT 0,   -- 用户手动重试过几次（只增）
+  error_class     TEXT,                          -- retryable / rate_limited / fatal
+  last_error      TEXT,
+  updated_at      INTEGER NOT NULL,
+  PRIMARY KEY (job_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_batches_state ON translation_job_batches(job_id, status);
 "#;
 
 /// 表里有没有某一列。用于迁移时决定能不能按名拷贝（`PRAGMA table_info`）。
@@ -1488,5 +1545,290 @@ mod migration_tests {
 
         let book = get_book(&conn, "b").unwrap().unwrap();
         assert_eq!(book.title, "定型书名");
+    }
+}
+
+#[cfg(test)]
+mod job_schema_tests {
+    use super::*;
+
+    /// 生产环境 `open()` 显式开了外键；内存库不经过 `open()`，
+    /// 这里补一次同样的 pragma，测的才是真实行为而不是编译默认值。
+    fn fresh() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        init(&conn).unwrap();
+        conn
+    }
+
+    fn add_book(conn: &Connection, id: &str) {
+        conn.execute(
+            "INSERT INTO books (id, type, format, path, size, mtime, title, added_at)
+             VALUES (?1, 'novel', 'txt', ?2, 1, 0, '书', 0)",
+            rusqlite::params![id, format!("/tmp/{id}.txt")],
+        )
+        .unwrap();
+    }
+
+    fn add_job(conn: &Connection, id: &str, book: &str, status: &str, hash: &str) {
+        conn.execute(
+            "INSERT INTO translation_jobs
+               (id, book_id, task_type, status, scope_key, config_hash, config_json,
+                prompt_version, total_batches, created_at, updated_at)
+             VALUES (?1, ?2, 'novel', ?3, 'all', ?4, '{}', 2, 1, 0, 0)",
+            rusqlite::params![id, book, status, hash],
+        )
+        .unwrap();
+    }
+
+    fn add_batch(conn: &Connection, job: &str, seq: i64) {
+        conn.execute(
+            "INSERT INTO translation_job_batches
+               (job_id, seq, status, source_hash, source_text, updated_at)
+             VALUES (?1, ?2, 'pending', 'h', '[]', 0)",
+            rusqlite::params![job, seq],
+        )
+        .unwrap();
+    }
+
+    fn count(conn: &Connection, table: &str) -> i64 {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// 新库：两张表、四个索引都建出来。
+    #[test]
+    fn init_creates_job_tables_and_indexes() {
+        let conn = fresh();
+
+        let tables: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table'
+                 AND name IN ('translation_jobs','translation_job_batches')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 2);
+
+        let indexes: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='index'
+                 AND name IN ('idx_jobs_status','idx_jobs_book',
+                              'idx_jobs_active','idx_batches_state')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexes, 4, "四个索引缺一个，任务列表与去重都会退化成全表扫");
+    }
+
+    /// 重复初始化不能报错、不能重建表、不能丢数据。
+    /// 真实触发路径：每次启动都会跑一次 `init`，而用户可能已经攒了几十个任务。
+    #[test]
+    fn init_is_idempotent_and_keeps_rows() {
+        let conn = fresh();
+        add_book(&conn, "b1");
+        add_job(&conn, "j1", "b1", "queued", "h1");
+        add_batch(&conn, "j1", 0);
+
+        init(&conn).unwrap();
+        init(&conn).unwrap();
+
+        assert_eq!(count(&conn, "translation_jobs"), 1);
+        assert_eq!(count(&conn, "translation_job_batches"), 1);
+    }
+
+    /// 老库升级：只有 books / translation_cache 的表，`init` 之后补上任务表，
+    /// 既有书籍与缓存一行不动。
+    #[test]
+    fn upgrades_existing_database_without_touching_old_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        // 1.1 之前的库：没有任务表
+        conn.execute_batch(
+            "CREATE TABLE books (
+               id TEXT PRIMARY KEY, type TEXT NOT NULL, format TEXT NOT NULL,
+               path TEXT NOT NULL UNIQUE, size INTEGER NOT NULL, mtime INTEGER NOT NULL,
+               title TEXT NOT NULL, author TEXT, cover_path TEXT,
+               cover_state TEXT NOT NULL DEFAULT 'pending',
+               meta_locked INTEGER NOT NULL DEFAULT 0,
+               status TEXT NOT NULL DEFAULT 'ok',
+               private INTEGER NOT NULL DEFAULT 0,
+               progress_json TEXT, metadata_json TEXT,
+               added_at INTEGER NOT NULL, last_read_at INTEGER
+             );
+             INSERT INTO books (id, type, format, path, size, mtime, title, added_at)
+             VALUES ('old','novel','txt','/tmp/old.txt',1,0,'旧书',0);",
+        )
+        .unwrap();
+
+        init(&conn).unwrap();
+
+        assert_eq!(count(&conn, "books"), 1, "升级不能动既有书籍");
+        add_job(&conn, "j1", "old", "queued", "h1");
+        assert_eq!(count(&conn, "translation_jobs"), 1);
+    }
+
+    /// 批次主键是 (job_id, seq)：同一任务不能有两个第 0 批。
+    #[test]
+    fn batch_primary_key_rejects_duplicate_seq() {
+        let conn = fresh();
+        add_book(&conn, "b1");
+        add_job(&conn, "j1", "b1", "queued", "h1");
+        add_batch(&conn, "j1", 0);
+
+        let dup = conn.execute(
+            "INSERT INTO translation_job_batches
+               (job_id, seq, status, source_hash, source_text, updated_at)
+             VALUES ('j1', 0, 'pending', 'h2', '[]', 0)",
+            [],
+        );
+        assert!(dup.is_err(), "同一批被写两次必须撞主键");
+
+        // 另一任务可以有自己的第 0 批（主键是复合的，不是全局序号）
+        add_job(&conn, "j2", "b1", "queued", "h2");
+        add_batch(&conn, "j2", 0);
+        assert_eq!(count(&conn, "translation_job_batches"), 2);
+    }
+
+    /// 批次必须挂在一个存在的任务上——否则 worker 永远扫不到它，用户也看不见。
+    #[test]
+    fn batch_requires_existing_job() {
+        let conn = fresh();
+        let orphan = conn.execute(
+            "INSERT INTO translation_job_batches
+               (job_id, seq, status, source_hash, source_text, updated_at)
+             VALUES ('nope', 0, 'pending', 'h', '[]', 0)",
+            [],
+        );
+        assert!(orphan.is_err(), "外键必须拦住无主批次");
+    }
+
+    /// 删任务，批次跟着走。设计里依赖 `ON DELETE CASCADE` 而不是手写两条 DELETE，
+    /// 就是为了「删任务」只有一个入口，不会哪天漏掉一张表。
+    #[test]
+    fn deleting_job_cascades_batches() {
+        let conn = fresh();
+        add_book(&conn, "b1");
+        add_job(&conn, "j1", "b1", "completed", "h1");
+        add_batch(&conn, "j1", 0);
+        add_batch(&conn, "j1", 1);
+        add_job(&conn, "j2", "b1", "completed", "h2");
+        add_batch(&conn, "j2", 0);
+
+        conn.execute("DELETE FROM translation_jobs WHERE id='j1'", [])
+            .unwrap();
+
+        assert_eq!(count(&conn, "translation_jobs"), 1);
+        assert_eq!(
+            count(&conn, "translation_job_batches"),
+            1,
+            "只该剩 j2 那一批"
+        );
+    }
+
+    /// 删书，任务与批次一起走（`delete_book` 只执行一条 `DELETE FROM books`，
+    /// 所以级联是它唯一清干净子表的手段）。
+    #[test]
+    fn deleting_book_cascades_jobs_and_batches() {
+        let conn = fresh();
+        add_book(&conn, "b1");
+        add_book(&conn, "b2");
+        add_job(&conn, "j1", "b1", "completed", "h1");
+        add_batch(&conn, "j1", 0);
+        add_batch(&conn, "j1", 1);
+        add_job(&conn, "j2", "b2", "queued", "h1");
+        add_batch(&conn, "j2", 0);
+
+        conn.execute("DELETE FROM books WHERE id='b1'", []).unwrap();
+
+        assert_eq!(count(&conn, "translation_jobs"), 1);
+        assert_eq!(count(&conn, "translation_job_batches"), 1);
+        let survivor: String = conn
+            .query_row("SELECT id FROM translation_jobs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(survivor, "j2", "只该留下另一本书的任务");
+    }
+
+    /// 同一本书 + 同一范围 + 同一配置，活跃任务只能有一个。
+    /// 终态（completed / failed / cancelled）不受限——用户翻完一章再翻一遍是正常操作。
+    #[test]
+    fn active_job_is_unique_per_scope_and_config() {
+        let conn = fresh();
+        add_book(&conn, "b1");
+        add_job(&conn, "j1", "b1", "queued", "h1");
+        let dup = conn.execute(
+            "INSERT INTO translation_jobs
+               (id, book_id, task_type, status, scope_key, config_hash, config_json,
+                prompt_version, total_batches, created_at, updated_at)
+             VALUES ('j2','b1','novel','running','all','h1','{}',2,1,0,0)",
+            [],
+        );
+        assert!(dup.is_err(), "同配置的第二个活跃任务必须被挡住");
+
+        // 终态可以并存
+        add_job(&conn, "j3", "b1", "completed", "h1");
+        add_job(&conn, "j4", "b1", "failed", "h1");
+        assert_eq!(count(&conn, "translation_jobs"), 3);
+    }
+
+    /// 换目标语言 / 换模型 / 换风格 → 另一个 `config_hash` → 允许同时跑。
+    /// 这是把 `config_hash` 塞进唯一索引的全部理由。
+    #[test]
+    fn different_config_hash_allows_parallel_active_jobs() {
+        let conn = fresh();
+        add_book(&conn, "b1");
+        add_job(&conn, "j1", "b1", "running", "hash-zh-fluent");
+        add_job(&conn, "j2", "b1", "queued", "hash-en-fluent");
+        add_job(&conn, "j3", "b1", "paused", "hash-zh-literary");
+        assert_eq!(count(&conn, "translation_jobs"), 3);
+    }
+
+    /// 不同范围、不同书都不受唯一索引约束。
+    #[test]
+    fn scope_and_book_separate_jobs() {
+        let conn = fresh();
+        add_book(&conn, "b1");
+        add_book(&conn, "b2");
+        add_job(&conn, "j1", "b1", "queued", "h1");
+        add_job(&conn, "j2", "b2", "queued", "h1");
+        conn.execute(
+            "UPDATE translation_jobs SET scope_key='ch:1-5' WHERE id='j1'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO translation_jobs
+               (id, book_id, task_type, status, scope_key, config_hash, config_json,
+                prompt_version, total_batches, created_at, updated_at)
+             VALUES ('j3','b1','novel','queued','ch:6-9','h1','{}',2,1,0,0)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(count(&conn, "translation_jobs"), 3);
+    }
+
+    /// 清缓存不能碰任务：两者是「加速层」与「资产」的关系，双向独立。
+    /// 这条如果哪天坏了，用户会看到「点了清理缓存，跑到一半的翻译没了」。
+    #[test]
+    fn clearing_translation_cache_keeps_jobs() {
+        let conn = fresh();
+        add_book(&conn, "b1");
+        add_job(&conn, "j1", "b1", "running", "h1");
+        add_batch(&conn, "j1", 0);
+        conn.execute(
+            "INSERT INTO translation_cache
+               (src_hash, src_lang, tgt_lang, provider, prompt_version, target, created_at)
+             VALUES ('h','','简体中文','openai:x',2,'t',0)",
+            [],
+        )
+        .unwrap();
+
+        conn.execute("DELETE FROM translation_cache", []).unwrap();
+
+        assert_eq!(count(&conn, "translation_cache"), 0);
+        assert_eq!(count(&conn, "translation_jobs"), 1);
+        assert_eq!(count(&conn, "translation_job_batches"), 1);
     }
 }
