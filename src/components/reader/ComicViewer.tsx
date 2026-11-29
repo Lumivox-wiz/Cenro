@@ -12,7 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { imageUrlToJpeg, ocrApi, type OcrBlocks } from "../../lib/ocr";
-import { translateBatch } from "../../lib/translate";
+import { loadConfig, translateBatch } from "../../lib/translate";
 import { comicApi, errorText, fileUrl } from "../../api";
 import type { Book, Progress, SpreadMode } from "../../types";
 import type { SpreadModePref } from "../../lib/prefs";
@@ -485,7 +485,8 @@ export default function ComicViewer({
         return;
       }
 
-      const out = await translateBatch(blocks.map((b) => b.text));
+      // 场景显式给 bubble：默认是正文，缺了这句会把气泡短句按段落去翻
+      const out = await translateBatch(blocks.map((b) => b.text), loadConfig("bubble"));
       setTranslated(out.texts);
     } catch (e) {
       setOcrNote(`翻译失败：${e instanceof Error ? e.message : String(e)}`);

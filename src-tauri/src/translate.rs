@@ -7,6 +7,11 @@
 //! 为什么默认本地而不是云：这是一款「不联网」的阅读器。默认端点指向本机常见的
 //! 推理服务（koboldcpp / Ollama / LM Studio 都兼容 OpenAI 的 chat/completions），
 //! 用户想接云端自己填端点，但默认不替他做决定。
+//!
+//! 提示词是**两维**的，不是一份万能模板：
+//! `kind` 决定译文的形体（气泡短句 / 正文档段 / 文档文字），`mode` 决定语气
+//! （直译 / 通顺 / 文学）。1.0.x 只有一份「这些是漫画气泡里的短句」，
+//! 接小说时会把整段叙述压成对话体——那是模板与内容错配，不是模型不行。
 
 use std::time::Duration;
 
@@ -17,11 +22,64 @@ use crate::error::{AppError, Result};
 
 /// 提示词版本。**改 `build_prompt` 的措辞就必须 +1**，否则旧缓存会继续喂给用户。
 /// 缓存键里带着它，所以不需要写数据迁移。
-pub const PROMPT_VERSION: i64 = 1;
+///
+/// v2：提示词从「漫画气泡专用」拆成「场景 × 风格」两个维度。
+/// 旧条目全部作废是有意的——v1 的译文全是按气泡短句的口吻压出来的，
+/// 拿它去喂正文段落只会更难读。
+pub const PROMPT_VERSION: i64 = 2;
 
 /// 单次请求最多塞多少行。7B 级模型一次给太多行会开始「合并同类项」，
 /// 20 行是实测里还能保持一一对应的上限。
 const CHUNK: usize = 20;
+
+/// 内容场景。决定「译文的形体」——短句还是成段，这一层改不了风格。
+///
+/// 缺省是 `Prose` 而不是 `Bubble`：漏传时宁可让正文按段落翻，
+/// 也不要让一整章小说被压成对话体。漫画那条链路自己会显式传 `bubble`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    /// 漫画气泡：OCR 出来的短句
+    Bubble,
+    /// 小说 / 章节正文
+    #[default]
+    Prose,
+    /// 文档性文字：PDF 段落、脚注、说明
+    Plain,
+}
+
+impl Kind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Kind::Bubble => "bubble",
+            Kind::Prose => "prose",
+            Kind::Plain => "plain",
+        }
+    }
+}
+
+/// 译文风格。只决定「怎么说话」，不决定「说成什么形状」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// 直译：词句对应优先
+    Literal,
+    /// 通顺：中文表达习惯优先
+    #[default]
+    Fluent,
+    /// 文学：保留节奏、语气与修辞
+    Literary,
+}
+
+impl Mode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Mode::Literal => "literal",
+            Mode::Fluent => "fluent",
+            Mode::Literary => "literary",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TranslateConfig {
@@ -32,9 +90,16 @@ pub struct TranslateConfig {
     pub model: String,
     /// 目标语言的中文描述，直接写进提示词（「简体中文」「英语」）
     pub target: String,
-    /// 可选 Bearer
+    /// 可选 Bearer。**只作为显式覆盖**：为空时由命令层从系统凭据里补，
+    /// 前端不再持有明文 Key。
     #[serde(default)]
     pub api_key: String,
+    /// 内容场景，见 [`Kind`]
+    #[serde(default)]
+    pub kind: Kind,
+    /// 译文风格，见 [`Mode`]
+    #[serde(default)]
+    pub mode: Mode,
 }
 
 #[derive(Debug, Serialize)]
@@ -81,6 +146,8 @@ pub fn translate_cached(
     texts: &[String],
 ) -> Result<TranslateOutcome> {
     let provider = provider_id(&cfg.endpoint);
+    let kind = cfg.kind.as_str();
+    let mode = cfg.mode.as_str();
     let mut out: Vec<Option<String>> = vec![None; texts.len()];
     let mut misses: Vec<usize> = Vec::new();
 
@@ -90,8 +157,9 @@ pub fn translate_cached(
             .query_row(
                 "SELECT target FROM translation_cache
                  WHERE src_hash = ?1 AND src_lang = '' AND tgt_lang = ?2
-                   AND provider = ?3 AND prompt_version = ?4",
-                rusqlite::params![key, cfg.target, provider, PROMPT_VERSION],
+                   AND provider = ?3 AND prompt_version = ?4
+                   AND kind = ?5 AND mode = ?6",
+                rusqlite::params![key, cfg.target, provider, PROMPT_VERSION, kind, mode],
                 |r| r.get(0),
             )
             .ok();
@@ -102,22 +170,27 @@ pub fn translate_cached(
     }
 
     // 只有未命中的才发请求，回来的按原位置填回去
+    let mut batches = 0;
     if !misses.is_empty() {
         let batch: Vec<String> = misses.iter().map(|&i| texts[i].clone()).collect();
         let res = translate(cfg, &batch)?;
+        batches = res.batches;
         for (slot, &idx) in misses.iter().enumerate() {
             let text = res.texts.get(slot).cloned().unwrap_or_default();
             if !text.trim().is_empty() {
                 let _ = conn.execute(
                     "INSERT INTO translation_cache
-                       (src_hash, src_lang, tgt_lang, provider, prompt_version, target, created_at)
-                     VALUES (?1, '', ?2, ?3, ?4, ?5, ?6)
+                       (src_hash, src_lang, tgt_lang, provider, prompt_version,
+                        kind, mode, target, created_at)
+                     VALUES (?1, '', ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                      ON CONFLICT DO UPDATE SET target = excluded.target, created_at = excluded.created_at",
                     rusqlite::params![
                         hash_text(&texts[idx]),
                         cfg.target,
                         provider,
                         PROMPT_VERSION,
+                        kind,
+                        mode,
                         text,
                         now_secs()
                     ],
@@ -129,7 +202,7 @@ pub fn translate_cached(
 
     Ok(TranslateOutcome {
         texts: out.into_iter().map(|t| t.unwrap_or_default()).collect(),
-        batches: 1,
+        batches,
     })
 }
 
@@ -158,7 +231,7 @@ pub fn translate(cfg: &TranslateConfig, texts: &[String]) -> Result<TranslateOut
 
     for chunk in texts.chunks(CHUNK) {
         batches += 1;
-        let prompt = build_prompt(chunk, &cfg.target);
+        let prompt = build_prompt(chunk, &cfg.target, cfg.kind, cfg.mode);
         let raw = post(cfg, &prompt)?;
         let mut lines = parse_lines(&raw, chunk.len());
         // 数量对不上时按「缺的留空」，前端会退回原文——宁可不译，不要错位
@@ -172,18 +245,49 @@ pub fn translate(cfg: &TranslateConfig, texts: &[String]) -> Result<TranslateOut
     })
 }
 
-/// 提示词要点：**只输出 JSON 数组**、与输入等长、不要解释。
-/// 7B 模型最容易犯的错是擅自合并短句或补一句「以下是翻译」，用 JSON 数组能同时挡住这两种。
-fn build_prompt(texts: &[String], target: &str) -> String {
+/// 提示词：**两段约束 + 一条格式铁律**。
+///
+/// 铁律那部分三条不能动：只输出 JSON 数组、与输入等长、不要解释。
+/// 7B 模型最容易犯的错是擅自合并短句或补一句「以下是翻译」，JSON 数组能同时挡住这两种。
+///
+/// 场景（`kind`）管形体，风格（`mode`）管语气。这两段分开写是有原因的：
+/// 同一段文字「直译」和「文学」的差别应该在措辞，不该顺带把段落压成气泡。
+fn build_prompt(texts: &[String], target: &str, kind: Kind, mode: Mode) -> String {
     let body = texts
         .iter()
         .map(|t| json!(t).to_string())
         .collect::<Vec<_>>()
         .join(",\n");
+
+    let scene = match kind {
+        Kind::Bubble => "这些是漫画气泡里的短句，译文要口语、简短，一条就是一句，不要换行。",
+        Kind::Prose => {
+            "这些是书里的正文段落，译文要保持段落完整：不要合并相邻条目，\
+             不要把长句拆成多条，段落内部不要额外换行。"
+        }
+        Kind::Plain => {
+            "这些是文档里的文字（说明、脚注、表格项），以准确为先，\
+             保留原有的编号、列表符号与数字。"
+        }
+    };
+
+    let style = match mode {
+        Mode::Literal => {
+            "风格：直译。以词句对应为准，宁可生硬也不改写；\
+             人名、地名、专有名词保留原文或在括号里夹注。"
+        }
+        Mode::Fluent => "风格：通顺。以中文的表达习惯为准，可以调整语序与断句；同一人物的称谓前后一致。",
+        Mode::Literary => {
+            "风格：文学。保留原文的节奏、语气与修辞，不同人物的口吻要能分辨；\
+             不要为了顺口丢掉细节。"
+        }
+    };
+
     format!(
         "把下面 JSON 数组里的每一条翻译成{target}，保持条数、顺序完全一致。\n\
          只输出一个 JSON 字符串数组，不要任何解释、不要代码块标记。\n\
-         这些是漫画气泡里的短句，译文要口语、简短。\n\n\
+         {scene}\n\
+         {style}\n\n\
          [{body}]"
     )
 }
@@ -348,6 +452,8 @@ mod tests {
             model: "m".into(),
             target: "简体中文".into(),
             api_key: String::new(),
+            kind: Kind::Bubble,
+            mode: Mode::Fluent,
         }
     }
 
@@ -414,7 +520,87 @@ mod tests {
             model: String::new(),
             target: "简体中文".into(),
             api_key: String::new(),
+            kind: Kind::Prose,
+            mode: Mode::Fluent,
         };
         assert!(translate(&cfg, &["hi".into()]).is_err());
+    }
+
+    /// 场景与风格必须真的写进提示词——这是 P0 的全部意义。
+    /// 曾经只有一份「漫画气泡」模板，接小说时整段叙述会被压成对话体。
+    #[test]
+    fn prompt_carries_scene_and_style() {
+        let texts = vec!["これは本です。".to_string()];
+
+        let bubble = build_prompt(&texts, "简体中文", Kind::Bubble, Mode::Fluent);
+        assert!(bubble.contains("漫画气泡"));
+        assert!(!bubble.contains("正文段落"));
+
+        let prose = build_prompt(&texts, "简体中文", Kind::Prose, Mode::Literary);
+        assert!(prose.contains("正文段落"));
+        assert!(!prose.contains("漫画气泡"));
+        assert!(prose.contains("文学"));
+
+        // 格式铁律三段都必须还在
+        for p in [&bubble, &prose] {
+            assert!(p.contains("JSON 字符串数组"));
+            assert!(p.contains("保持条数、顺序完全一致"));
+        }
+    }
+
+    /// 风格不同 = 缓存不共享。否则先按「直译」翻一遍，再切「文学」会直接命中旧结果。
+    #[test]
+    fn scene_and_mode_participate_in_cache_key() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init(&conn).unwrap();
+        let c = cfg("http://127.0.0.1:5001/v1/chat/completions");
+
+        conn.execute(
+            "INSERT INTO translation_cache
+               (src_hash, src_lang, tgt_lang, provider, prompt_version,
+                kind, mode, target, created_at)
+             VALUES (?1, '', ?2, ?3, ?4, 'bubble', 'fluent', '旧译文', 0)",
+            rusqlite::params![
+                hash_text("你好"),
+                c.target,
+                provider_id(&c.endpoint),
+                PROMPT_VERSION
+            ],
+        )
+        .unwrap();
+
+        // 同端点、同文本，但场景换成正文 → 必须当未命中，去连一个死端口
+        let mut prose = cfg("http://127.0.0.1:1/v1/chat/completions");
+        prose.kind = Kind::Prose;
+        assert!(translate_cached(&conn, &prose, &["你好".into()]).is_err());
+
+        // 只改风格也一样
+        let mut literary = cfg("http://127.0.0.1:1/v1/chat/completions");
+        literary.mode = Mode::Literary;
+        assert!(translate_cached(&conn, &literary, &["你好".into()]).is_err());
+    }
+
+    /// 全命中时不该发出任何请求，`batches` 也该是 0（旧实现写死 1，诊断时会误判）。
+    #[test]
+    fn batches_counts_only_real_requests() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init(&conn).unwrap();
+        let c = cfg("http://127.0.0.1:5001/v1/chat/completions");
+        conn.execute(
+            "INSERT INTO translation_cache
+               (src_hash, src_lang, tgt_lang, provider, prompt_version,
+                kind, mode, target, created_at)
+             VALUES (?1, '', ?2, ?3, ?4, 'bubble', 'fluent', '你好', 0)",
+            rusqlite::params![
+                hash_text("你好"),
+                c.target,
+                provider_id(&c.endpoint),
+                PROMPT_VERSION
+            ],
+        )
+        .unwrap();
+
+        let got = translate_cached(&conn, &c, &["你好".into()]).unwrap();
+        assert_eq!(got.batches, 0);
     }
 }

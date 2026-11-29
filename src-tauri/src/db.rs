@@ -106,9 +106,13 @@ CREATE TABLE IF NOT EXISTS translation_cache (
   tgt_lang       TEXT NOT NULL,
   provider       TEXT NOT NULL,      -- openai:<host>，同一端点换模型也算不同来源
   prompt_version INTEGER NOT NULL,
+  -- 场景 / 风格也是键的一部分：同一句「直译」和「文学」是两个译文，
+  -- 只按原文哈希缓存会让切换风格后立刻命中旧结果
+  kind           TEXT NOT NULL DEFAULT 'bubble',
+  mode           TEXT NOT NULL DEFAULT 'fluent',
   target         TEXT NOT NULL,
   created_at     INTEGER NOT NULL,
-  PRIMARY KEY (src_hash, src_lang, tgt_lang, provider, prompt_version)
+  PRIMARY KEY (src_hash, src_lang, tgt_lang, provider, prompt_version, kind, mode)
 );
 
 CREATE TABLE IF NOT EXISTS library_roots (
@@ -121,6 +125,18 @@ CREATE TABLE IF NOT EXISTS library_roots (
 /// 表里有没有某一列。用于迁移时决定能不能按名拷贝（`PRAGMA table_info`）。
 fn has_column(conn: &Connection, column: &str) -> bool {
     let Ok(mut stmt) = conn.prepare("PRAGMA table_info(books)") else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) else {
+        return false;
+    };
+    rows.flatten().any(|name| name == column)
+}
+
+/// 同上，但表名可传。`books` 之外的迁移（翻译缓存）用它。
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> bool {
+    let sql = format!("PRAGMA table_info({table})");
+    let Ok(mut stmt) = conn.prepare(&sql) else {
         return false;
     };
     let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) else {
@@ -206,6 +222,50 @@ fn migrate_relax_type_check(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// 翻译缓存的键从五列扩到七列（加 `kind` / `mode`）。
+///
+/// SQLite 改不了主键，只能重建表。**旧行不搬**：同一批改动把 `PROMPT_VERSION`
+/// 从 1 升到 2，旧行在新键下永远查不到，搬过来只是造一批永不命中的垃圾。
+/// 缓存不是资产，可以丢。
+///
+/// 新列必须带默认值：装回旧版时，旧代码的 INSERT 列清单里没有 kind/mode，
+/// 没有默认值就会撞 NOT NULL，表现成「翻译突然全都失败」。
+fn migrate_translation_cache_key(conn: &Connection) -> Result<()> {
+    let exists: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='translation_cache'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if exists.is_none() {
+        return Ok(()); // 全新库由 SCHEMA 建
+    }
+    if table_has_column(conn, "translation_cache", "kind") {
+        return Ok(());
+    }
+
+    conn.execute_batch(
+        "BEGIN;
+         CREATE TABLE translation_cache_new (
+           src_hash       TEXT NOT NULL,
+           src_lang       TEXT NOT NULL,
+           tgt_lang       TEXT NOT NULL,
+           provider       TEXT NOT NULL,
+           prompt_version INTEGER NOT NULL,
+           kind           TEXT NOT NULL DEFAULT 'bubble',
+           mode           TEXT NOT NULL DEFAULT 'fluent',
+           target         TEXT NOT NULL,
+           created_at     INTEGER NOT NULL,
+           PRIMARY KEY (src_hash, src_lang, tgt_lang, provider, prompt_version, kind, mode)
+         );
+         DROP TABLE translation_cache;
+         ALTER TABLE translation_cache_new RENAME TO translation_cache;
+         COMMIT;",
+    )?;
+    Ok(())
+}
+
 pub fn init(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA)?;
 
@@ -225,6 +285,7 @@ pub fn init(conn: &Connection) -> Result<()> {
     );
 
     migrate_relax_type_check(conn)?;
+    migrate_translation_cache_key(conn)?;
 
     /*
      * 高亮锚点。老库的 annotations 表没有这一列，
@@ -1194,6 +1255,62 @@ mod annotation_tests {
 #[cfg(test)]
 mod migration_tests {
     use super::*;
+
+    /// 1.0.x 的翻译缓存是五列主键，`kind` / `mode` 进不了键。
+    /// 升级后：表要能重建、旧行可以丢、新列要有默认值（否则装回旧版会撞 NOT NULL）。
+    #[test]
+    fn migrates_translation_cache_to_seven_column_key() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE translation_cache (
+               src_hash       TEXT NOT NULL,
+               src_lang       TEXT NOT NULL,
+               tgt_lang       TEXT NOT NULL,
+               provider       TEXT NOT NULL,
+               prompt_version INTEGER NOT NULL,
+               target         TEXT NOT NULL,
+               created_at     INTEGER NOT NULL,
+               PRIMARY KEY (src_hash, src_lang, tgt_lang, provider, prompt_version)
+             );
+             INSERT INTO translation_cache
+               (src_hash, src_lang, tgt_lang, provider, prompt_version, target, created_at)
+             VALUES ('old', '', '简体中文', 'openai:x', 1, '旧译文', 0);",
+        )
+        .unwrap();
+
+        init(&conn).unwrap();
+
+        // 旧行按设计被丢掉（PROMPT_VERSION 升到 2，搬过来也命不中）
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM translation_cache", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+
+        // 新键：同 hash 不同 mode 可并存
+        for mode in ["fluent", "literary"] {
+            conn.execute(
+                "INSERT INTO translation_cache
+                   (src_hash, src_lang, tgt_lang, provider, prompt_version, kind, mode, target, created_at)
+                 VALUES ('h', '', '简体中文', 'openai:x', 2, 'prose', ?1, '译文', 0)",
+                rusqlite::params![mode],
+            )
+            .unwrap();
+        }
+
+        // 旧版代码的列清单（不含 kind/mode）也要写得进去，否则降级即崩
+        conn.execute(
+            "INSERT INTO translation_cache
+               (src_hash, src_lang, tgt_lang, provider, prompt_version, target, created_at)
+             VALUES ('h2', '', '简体中文', 'openai:x', 2, 'x', 0)",
+            [],
+        )
+        .unwrap();
+
+        let total: i64 = conn
+            .query_row("SELECT COUNT(*) FROM translation_cache", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total, 3);
+    }
 
     /// 旧版本库没有 meta_locked 列，升级后必须能正常读出来。
     /// 这条路径真实存在：用户的书库是上一版建的，`CREATE TABLE IF NOT EXISTS`

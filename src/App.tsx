@@ -5,6 +5,7 @@ import { UploadCloud } from "lucide-react";
 import { api, docxApi, errorText, fileUrl, mdApi, privacyApi, tagApi, xlsxApi } from "./api";
 import type { TagCount } from "./api";
 import { installGlobalErrorLogging, logError, logInfo, logWarn } from "./lib/log";
+import { migrateLegacyApiKey } from "./lib/translate";
 import { computeStats } from "./lib/stats";
 import type { PrivacyStatus } from "./api";
 import { IS_MOBILE } from "./lib/platform";
@@ -296,6 +297,17 @@ export default function App() {
       .catch(() => {
         /* 非 Tauri 环境拿不到，菜单里就不出现隐私项 */
       });
+  }, []);
+
+  /*
+   * 1.0.x 把翻译服务的 Key 明文放在 prefs（localStorage）里。
+   * 挂载时迁到后端凭据存储，成功后再抹掉旧值——失败就留着，下次启动再试，
+   * 不打搅用户（他只会发现翻译还能用，本来也不需要知道 Key 换了地方）。
+   */
+  useEffect(() => {
+    void migrateLegacyApiKey().then((ok) => {
+      if (!ok) logWarn("翻译 Key 迁移到系统凭据失败，旧值仍保留在偏好设置里");
+    });
   }, []);
 
   /*

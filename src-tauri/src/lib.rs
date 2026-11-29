@@ -30,6 +30,7 @@ mod scanner;
 mod text;
 mod translate;
 mod util;
+mod secrets;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -410,6 +411,9 @@ pub fn run() {
             commands::ocr_clear,
             commands::ocr_blocks,
             commands::translate_texts,
+            commands::secret_set,
+            commands::secret_state,
+            commands::secret_clear,
             commands::export_annotations,
             commands::import_annotations,
             commands::log_frontend,

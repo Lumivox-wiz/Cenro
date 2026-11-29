@@ -2286,11 +2286,55 @@ pub fn ocr_blocks(
 pub fn translate_texts(
     state: State<'_, AppState>,
     texts: Vec<String>,
-    config: crate::translate::TranslateConfig,
+    mut config: crate::translate::TranslateConfig,
 ) -> Result<crate::translate::TranslateOutcome> {
+    /*
+     * Key 由后端自己补。前端只负责「保存 / 清除」，不再持有明文——
+     * 这样前端日志、开发者工具、将来任何一条「导出偏好」都漏不出凭据。
+     * 显式传来的 api_key 仍然优先，给「保存前先试一下」这种用法留口子。
+     */
+    if config.api_key.trim().is_empty() {
+        if let Some(key) = crate::secrets::get(&state.data_dir) {
+            config.api_key = key;
+        }
+    }
+
     // 缓存命中就不发请求：翻回上一页、重开一本书是最高频的场景
     let conn = state.db.lock().map_err(|_| AppError::Other("数据库忙".into()))?;
     crate::translate::translate_cached(&conn, &config, &texts)
+}
+
+/// Key 的存放状态。前端只拿到「配没配」和「存在哪种后端」，永远拿不到 Key 本身。
+#[derive(serde::Serialize)]
+pub struct SecretState {
+    pub configured: bool,
+    /// `dpapi`（Windows，密文与账户绑定）或 `private-file`（应用私有目录 + 0600）
+    pub backend: String,
+}
+
+fn secret_state_of(state: &AppState) -> SecretState {
+    SecretState {
+        configured: crate::secrets::configured(&state.data_dir),
+        backend: crate::secrets::backend().to_string(),
+    }
+}
+
+#[tauri::command]
+pub fn secret_set(state: State<'_, AppState>, value: String) -> Result<SecretState> {
+    crate::secrets::set(&state.data_dir, &value)?;
+    // 回读一次：写失败或解密不可用时，设置页会立刻显示「未保存」，而不是假装成功
+    Ok(secret_state_of(&state))
+}
+
+#[tauri::command]
+pub fn secret_state(state: State<'_, AppState>) -> Result<SecretState> {
+    Ok(secret_state_of(&state))
+}
+
+#[tauri::command]
+pub fn secret_clear(state: State<'_, AppState>) -> Result<SecretState> {
+    crate::secrets::clear(&state.data_dir)?;
+    Ok(secret_state_of(&state))
 }
 
 #[tauri::command]

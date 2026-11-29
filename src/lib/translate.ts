@@ -1,42 +1,54 @@
 /**
  * 译文入口。
  *
- * 有两条路，按可用性排序：
- * 1. **系统内置 `Translator` API**（Chrome 138+ / Edge 148+ 桌面）：零配置、可离线。
- *    实现在 `translate.ts` 的 `systemTranslator` 里——**但在 Tauri 的 WebView2 中实测
- *    所有语言对都报 `unavailable`**（Edge 浏览器里同一个语言对是 `downloadable`），
- *    所以它现在只是「探测 + 如实告知」，还不能真正干活。
- * 2. **OpenAI 兼容端点**（默认指向本机推理服务）：走后端 reqwest。
- *    前端直连会被 CSP 的 connect-src 拦掉，改 CSP 等于开一个任意出网的口子。
+ * 走到模型的路只有一条：**OpenAI 兼容端点**，走后端 reqwest。
+ * 前端直连会被 CSP 的 `connect-src` 拦掉，改 CSP 等于开一个任意出网的口子。
+ *
+ * 曾经还有第二条：系统内置 `Translator` API（Chrome 138+ / Edge 148+ 桌面）。
+ * 实测在 WebView2 里 `ja→zh` / `en→zh` **全部 `unavailable`**（同一语言对在 Edge
+ * 浏览器里是 `downloadable`）——WebView2 不装 Chromium 那套语言包组件。
+ * 探针只能证明「接口存在」，不能证明「能力可用」，所以只保留探测与如实告知，
+ * 不把它当 Provider。详见 `docs/TRANSLATION_VERIFY.md`。
+ *
+ * 提示词两维：`kind`（场景：气泡 / 正文 / 文档）由调用方按格式决定，
+ * `mode`（风格：直译 / 通顺 / 文学）由用户在设置里选。
  */
 import { invoke } from "@tauri-apps/api/core";
-import { DEFAULT_PREFS, loadPrefs } from "./prefs";
+import {
+  DEFAULT_PREFS,
+  dropLegacyApiKey,
+  loadPrefs,
+  peekLegacyApiKey,
+  type TranslateMode,
+} from "./prefs";
+
+/** 内容场景。与 Rust 侧 `translate::Kind` 的 serde 值一一对应 */
+export type TranslateKind = "bubble" | "prose" | "plain";
 
 export type TranslateConfig = {
   endpoint: string;
   model: string;
   target: string;
-  apiKey: string;
+  /** 场景。缺省按正文处理——宁可把漫画翻成段落，也不要让小说被压成对话体 */
+  kind: TranslateKind;
+  mode: TranslateMode;
 };
 
 /**
  * 配置就住在 `Prefs` 里（和字号、主题同一套存储与「恢复默认」），
  * 不再单独开一个 localStorage 键——两处存同一件事，迟早对不上。
+ *
+ * 注意这里**没有 apiKey**：Key 由 Rust 侧 `secrets` 模块保管，
+ * 前端只在设置页做「保存 / 清除」，任何一次翻译请求都不带明文。
  */
-export const DEFAULT_CONFIG: TranslateConfig = {
-  endpoint: DEFAULT_PREFS.translateEndpoint,
-  model: DEFAULT_PREFS.translateModel,
-  target: DEFAULT_PREFS.translateTarget,
-  apiKey: DEFAULT_PREFS.translateApiKey,
-};
-
-export function loadConfig(): TranslateConfig {
+export function loadConfig(kind: TranslateKind = "prose"): TranslateConfig {
   const p = loadPrefs();
   return {
-    endpoint: p.translateEndpoint || DEFAULT_CONFIG.endpoint,
-    model: p.translateModel || DEFAULT_CONFIG.model,
-    target: p.translateTarget || DEFAULT_CONFIG.target,
-    apiKey: p.translateApiKey ?? "",
+    endpoint: p.translateEndpoint || DEFAULT_PREFS.translateEndpoint,
+    model: p.translateModel || DEFAULT_PREFS.translateModel,
+    target: p.translateTarget || DEFAULT_PREFS.translateTarget,
+    kind,
+    mode: p.translateMode ?? DEFAULT_PREFS.translateMode,
   };
 }
 
@@ -47,15 +59,48 @@ export async function translateBatch(
   texts: string[],
   cfg: TranslateConfig = loadConfig(),
 ): Promise<TranslateOutcome> {
-  return invoke<TranslateOutcome>("translate_texts", {
-    texts,
-    config: {
-      endpoint: cfg.endpoint,
-      model: cfg.model,
-      target: cfg.target,
-      api_key: cfg.apiKey,
-    },
-  });
+  return invoke<TranslateOutcome>("translate_texts", { texts, config: cfg });
+}
+
+export type SecretState = {
+  /** 后端是否已存有 Key */
+  configured: boolean;
+  /** `dpapi`（Windows，密文与账户绑定）/ `private-file`（私有目录 + 0600） */
+  backend: string;
+};
+
+/** Key 的存取。前端拿不到明文，只能写、只能问「配没配」。 */
+export const secretApi = {
+  state: () => invoke<SecretState>("secret_state"),
+  set: (value: string) => invoke<SecretState>("secret_set", { value }),
+  clear: () => invoke<SecretState>("secret_clear"),
+};
+
+/**
+ * 把 1.0.x 留在 localStorage 里的明文 Key 迁到后端凭据存储。
+ *
+ * 顺序不能反：**先存成、再删旧**。存失败就原样留在 localStorage 并返回 false，
+ * 下次启动再试——宁可多留一轮明文，也不要升级一次就把用户的 Key 弄丢。
+ *
+ * 幂等：没有遗留值、或已经迁过，直接返回 true。
+ */
+let migration: Promise<boolean> | null = null;
+
+export function migrateLegacyApiKey(): Promise<boolean> {
+  if (migration) return migration;
+  migration = (async () => {
+    const legacy = peekLegacyApiKey();
+    if (!legacy) return true;
+    try {
+      const st = await secretApi.set(legacy);
+      if (!st.configured) return false;
+      dropLegacyApiKey();
+      return true;
+    } catch {
+      return false;
+    }
+  })();
+  return migration;
 }
 
 export type SystemTranslatorState =
@@ -68,6 +113,7 @@ export type SystemTranslatorState =
  *
  * 只做探测、不发起下载：`Translator.create()` 要求用户手势，
  * 在打开页面时静默初始化会直接抛 `NotAllowedError`。
+ * 结果只用于在设置页解释「为什么内置翻译用不了」，不参与 Provider 选择。
  */
 export async function probeSystemTranslator(
   source: string,

@@ -138,9 +138,25 @@ export interface Prefs {
   translateModel: string;
   /** 目标语言，直接写进提示词 */
   translateTarget: string;
-  /** 可选 Bearer；本地服务留空即可 */
-  translateApiKey: string;
+  /**
+   * 译文风格：直译 / 通顺 / 文学。
+   *
+   * 内容场景（气泡 / 正文 / 文档）**不是偏好**，由调用方按格式决定——
+   * 让用户去选「我现在读的是小说还是漫画」，是让用户替程序判断。
+   */
+  translateMode: TranslateMode;
 }
+
+/*
+ * API Key 不在 prefs 里，也不在 localStorage 里。
+ *
+ * 1.0.x 曾把 `translateApiKey` 明文存进这份 JSON；1.1 起改由 Rust 侧
+ * `secrets` 模块保管（Windows 走 DPAPI，其余平台走私有目录 + 0600），
+ * 前端只保留「保存 / 清除」两个动作。遗留值由 `takeLegacyApiKey()` 迁移。
+ */
+
+/** 译文风格。与 Rust 侧 `translate::Mode` 的 serde 值一一对应 */
+export type TranslateMode = "literal" | "fluent" | "literary";
 
 const KEY = "reader.prefs.v1";
 
@@ -182,7 +198,7 @@ export const DEFAULT_PREFS: Prefs = {
   translateEndpoint: "http://127.0.0.1:5001/v1/chat/completions",
   translateModel: "local",
   translateTarget: "简体中文",
-  translateApiKey: "",
+  translateMode: "fluent",
 };
 
 export function loadPrefs(): Prefs {
@@ -208,9 +224,46 @@ export function loadPrefs(): Prefs {
 
 export function savePrefs(prefs: Prefs) {
   try {
-    localStorage.setItem(KEY, JSON.stringify(prefs));
+    /*
+     * 防御性剥离：1.0.x 的旧调用点、或从旧备份里恢复出来的 prefs，都可能带着
+     * `translateApiKey`。写盘前统一摘掉，避免「已经迁到凭据库了，又被一条旧路径写回去」。
+     */
+    const copy = { ...prefs } as Prefs & { translateApiKey?: string };
+    delete copy.translateApiKey;
+    localStorage.setItem(KEY, JSON.stringify(copy));
   } catch {
     /* 隐私模式等场景写入失败不影响运行 */
+  }
+}
+
+/** 1.0.x 遗留：明文 Key 就嵌在这份 prefs JSON 里。 */
+export function peekLegacyApiKey(): string | null {
+  try {
+    const raw = localStorage.getItem(KEY);
+    if (!raw) return null;
+    const k = (JSON.parse(raw) as { translateApiKey?: string }).translateApiKey;
+    return typeof k === "string" && k.trim() ? k.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 抹掉 localStorage 里的明文 Key。
+ *
+ * **必须在凭据确实存好之后才调用**。顺序反了，等于升级一次就把用户的 Key 弄丢，
+ * 而他只会在下一次翻译失败时才发现。
+ */
+export function dropLegacyApiKey() {
+  try {
+    const raw = localStorage.getItem(KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!("translateApiKey" in parsed)) return;
+    delete parsed.translateApiKey;
+    localStorage.setItem(KEY, JSON.stringify(parsed));
+  } catch {
+    /* 读不出来就没什么可删的 */
   }
 }
 
