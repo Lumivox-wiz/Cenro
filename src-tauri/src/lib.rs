@@ -18,6 +18,7 @@ mod mobi;
 mod mobi_huff;
 mod ofd;
 mod privacy;
+mod probe;
 mod xlsx;
 mod db;
 mod error;
@@ -461,6 +462,7 @@ pub fn run() {
             commands::ocr_clear,
             commands::ocr_blocks,
             commands::translate_texts,
+            commands::probe_translation_services,
             commands::create_translation_job,
             commands::get_translation_job,
             commands::list_translation_jobs,

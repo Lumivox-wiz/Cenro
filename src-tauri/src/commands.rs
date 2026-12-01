@@ -2481,6 +2481,13 @@ pub fn translate_texts(
     crate::translate::translate_cached(&conn, &config, &texts)
 }
 
+/// 探测本机的翻译服务。只在用户点「自动检测」时调用——
+/// 模块里没有任何启动路径会碰它（见 `probe.rs` 顶部三条约束）。
+#[tauri::command]
+pub fn probe_translation_services() -> crate::probe::ProbeReport {
+    crate::probe::probe_all(cfg!(target_os = "android") || cfg!(target_os = "ios"))
+}
+
 /// Key 的存放状态。前端只拿到「配没配」和「存在哪种后端」，永远拿不到 Key 本身。
 #[derive(serde::Serialize)]
 pub struct SecretState {

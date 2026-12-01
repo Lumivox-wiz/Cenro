@@ -1,7 +1,15 @@
 import { useEffect, useState } from "react";
 
 import type { Prefs, TranslateMode } from "../../lib/prefs";
-import { loadConfig, secretApi, translateBatch, type SecretState } from "../../lib/translate";
+import {
+  loadConfig,
+  probeLocalServices,
+  secretApi,
+  translateBatch,
+  type ProbeHit,
+  type SecretState,
+} from "../../lib/translate";
+import { IS_MOBILE } from "../../lib/platform";
 import { logWarn } from "../../lib/log";
 import { SectionHead } from "./Controls";
 import type { SectionProps } from "./shared";
@@ -37,6 +45,9 @@ export default function TranslateSettings({ prefs, onPrefs }: SectionProps) {
   const [testing, setTesting] = useState(false);
   const [result, setResult] = useState<{ ok: boolean; msg: string } | null>(null);
   /** 待保存的 Key 草稿。保存成功立刻清空——页面上不常驻明文 */
+  /** 探测结果只在面板里展示，用户点一下才写进 prefs——绝不自动改配置 */
+  const [hits, setHits] = useState<ProbeHit[] | null>(null);
+  const [probing, setProbing] = useState(false);
   const [draftKey, setDraftKey] = useState("");
   const [keyBusy, setKeyBusy] = useState(false);
   const [keyState, setKeyState] = useState<SecretState | null>(null);
@@ -73,6 +84,52 @@ export default function TranslateSettings({ prefs, onPrefs }: SectionProps) {
     } finally {
       setTesting(false);
     }
+  };
+
+  /**
+   * 自动检测本机服务。手机端不探：127.0.0.1 在手机上指手机自己，
+   * 探出来必然是「没找到」，还会让用户以为电脑上的服务坏了。
+   */
+  const detect = async () => {
+    if (probing) return;
+    setProbing(true);
+    setHits(null);
+    setResult(null);
+    try {
+      const report = await probeLocalServices();
+      if (report.skipped_reason === "mobile") {
+        setResult({
+          ok: false,
+          msg: "手机上没法探电脑上的服务（127.0.0.1 是手机自己）。请填电脑的局域网地址。",
+        });
+        return;
+      }
+      setHits(report.hits);
+      setResult(
+        report.hits.length === 0
+          ? {
+              ok: false,
+              msg: "没找到本机服务：先启动 koboldcpp / Ollama / LM Studio，再点一次检测。云端接口请直接填地址与 Key。",
+            }
+          : { ok: true, msg: `找到 ${report.hits.length} 个本机服务，选一个「使用」。` },
+      );
+    } catch (e) {
+      setResult({ ok: false, msg: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setProbing(false);
+    }
+  };
+
+  const useHit = (hit: ProbeHit) => {
+    onPrefs({
+      translateEndpoint: hit.endpoint,
+      translateModel: hit.suggested_model || "local",
+    });
+    setHits(null);
+    setResult({
+      ok: true,
+      msg: `已填入 ${hit.label}（${hit.host}:${hit.port}）。点「测试连接」确认能翻。`,
+    });
   };
 
   const saveKey = async () => {
@@ -255,6 +312,11 @@ export default function TranslateSettings({ prefs, onPrefs }: SectionProps) {
           >
             清除 Key
           </button>
+          {!IS_MOBILE && (
+            <button className="btn btn-secondary" onClick={() => void detect()} disabled={probing}>
+              {probing ? "正在检测…" : "自动检测"}
+            </button>
+          )}
           <button className="btn btn-secondary" onClick={() => void test()} disabled={testing}>
             {testing ? "正在测试…" : "测试连接"}
           </button>
@@ -263,6 +325,38 @@ export default function TranslateSettings({ prefs, onPrefs }: SectionProps) {
         {result && (
           <div className="field-hint" data-tone={result.ok ? "ok" : "danger"}>
             {result.msg}
+          </div>
+        )}
+
+        {hits && hits.length > 0 && (
+          <div className="drawer-section">
+            <div className="section-title">找到的本机服务</div>
+            {/* 不用 .backup-pair：那是给「两个输入框」设计的 1fr 1fr 网格，
+                放到「说明 + 按钮」上会把模型名挤成三行。改成说明吃满剩余宽度。 */}
+            {hits.map((hit) => (
+              <div
+                key={`${hit.host}:${hit.port}`}
+                style={{ display: "flex", alignItems: "center", gap: "var(--sp-3)" }}
+              >
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div className="field-label">
+                    {hit.label} · {hit.host}:{hit.port}
+                  </div>
+                  <div className="field-hint">
+                    {hit.models.length > 0
+                      ? `模型：${hit.models.join("、")}`
+                      : "服务在跑，但还没有模型。先加载一个模型再用。"}
+                  </div>
+                </div>
+                <button
+                  className="btn btn-secondary"
+                  style={{ flexShrink: 0 }}
+                  onClick={() => useHit(hit)}
+                >
+                  使用
+                </button>
+              </div>
+            ))}
           </div>
         )}
       </div>

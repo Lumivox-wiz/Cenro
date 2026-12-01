@@ -62,6 +62,37 @@ export async function translateBatch(
   return invoke<TranslateOutcome>("translate_texts", { texts, config: cfg });
 }
 
+/* ---------------- 本机服务探测 ---------------- */
+
+/** 与 Rust 侧 `probe::ServiceKind` 的 serde 值一致 */
+export type ProbeServiceKind = "koboldcpp" | "ollama" | "lm_studio" | "compatible";
+
+export interface ProbeHit {
+  kind: ProbeServiceKind;
+  label: string;
+  host: string;
+  port: number;
+  /** 点「使用」写进 prefs 的 chat/completions 地址 */
+  endpoint: string;
+  /** 最多 8 个，只是让人认出是哪个服务 */
+  models: string[];
+  /** Ollama 必须是真模型名，其余填 local 即可 */
+  suggested_model: string;
+}
+
+export interface ProbeReport {
+  hits: ProbeHit[];
+  /** "mobile" 表示这一端跳过了探测；null 表示探过 */
+  skipped_reason: "mobile" | null;
+}
+
+/**
+ * 探本机服务。后端只走固定白名单 + 只读健康检查，不发正文、不带 Key。
+ * **只在用户点按钮时调用**——启动时静默探测既慢又像恶意软件。
+ */
+export const probeLocalServices = (): Promise<ProbeReport> =>
+  invoke<ProbeReport>("probe_translation_services");
+
 export type SecretState = {
   /** 后端是否已存有 Key */
   configured: boolean;

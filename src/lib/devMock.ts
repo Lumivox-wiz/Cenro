@@ -324,6 +324,27 @@ export function installDevMock(): void {
       const hit = books.find((b) => b.format === want) ?? books[0];
       return hit.id;
     },
+    /* 本机服务探测：?probe=none 可以核对「没找到」时的指引文案 */
+    probe_translation_services: () => {
+      if (new URLSearchParams(location.search).get("probe") === "none") {
+        return { hits: [], skipped_reason: null };
+      }
+      return {
+        hits: [
+          {
+            kind: "koboldcpp", label: "koboldcpp", host: "127.0.0.1", port: 5001,
+            endpoint: "http://127.0.0.1:5001/v1/chat/completions",
+            models: ["Meissa-Qwen2.5-7B-Instruct"], suggested_model: "local",
+          },
+          {
+            kind: "ollama", label: "Ollama", host: "127.0.0.1", port: 11434,
+            endpoint: "http://127.0.0.1:11434/v1/chat/completions",
+            models: ["qwen2.5:7b", "llama3.2"], suggested_model: "qwen2.5:7b",
+          },
+        ],
+        skipped_reason: null,
+      };
+    },
     book_kind: (a) => books.find((b) => b.id === a.id)?.type ?? "novel",
     save_progress: () => null,
     update_book_meta: (a) => {
