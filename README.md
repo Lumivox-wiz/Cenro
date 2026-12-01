@@ -2,7 +2,7 @@
 
 ![岑序 Cenro：所有格式，一座书架](docs/assets/cenro-banner@2x.png)
 
-不联网、不要账号、不推书。书是你的文件，阅读记录是本机的一个 SQLite 文件。
+默认本地、不要账号、不推书。书是你的文件，阅读记录是本机的一个 SQLite 文件。
 
 **v1.0.1**（2026-11-19）· Windows 与 Android 都有可安装构建 · [GPL-3.0-or-later](LICENSE) · Tauri 2 + React 19
 
@@ -139,7 +139,7 @@ npm run tauri dev
 ```bash
 npx tsc --noEmit                 # 前端类型
 npm run build                    # 前端产物（会先跑 prebuild 同步 pdf.js 资源）
-cd src-tauri && cargo test       # Rust 单测（125 项）
+cd src-tauri && cargo test       # Rust 单测（数量不写死，见输出）
 
 npm run dev                      # 另开一个终端
 npm run smoke                    # 用浏览器把八种阅读器与主要交互跑一遍

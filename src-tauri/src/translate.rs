@@ -168,10 +168,10 @@ impl std::fmt::Display for TranslateFailure {
 
 /// 缓存里服务身份用的命名空间前缀。
 ///
-/// **改 `endpoint_key` 的规范化规则、或改身份里包含哪些部分，就要换它**（`ep1` → `ep2`）。
+/// **改 `endpoint_key` 的规范化规则、或改身份里包含哪些部分，就要换它**（`ep2` → `ep3`）。
 /// 换掉之后旧行一条都命不中——这正是想要的：旧行是按另一套规则算出来的，
 /// 拿它当新规则的结果用，只在「规则恰好等价」时才正确，而那种巧合不值得赌。
-const CACHE_NS: &str = "ep1";
+const CACHE_NS: &str = "ep2";
 
 /// 端点的**完整身份**：`scheme://host[:port]` + 路径 + 有效 query。
 ///
@@ -240,11 +240,25 @@ pub fn endpoint_key(endpoint: &str) -> String {
 /// 缓存键里的服务身份。**与 `jobs::config_hash` 用的是同一套规则**，
 /// 两边不一致就会重新出现「任务认成两个、缓存认成一个」的老问题。
 ///
-/// 带命名空间前缀 `ep1|` 是有意的：1.1 及以前写进 `translation_cache.provider` 的是
-/// `openai:<host>`（丢路径）。前缀保证旧行一条都命中不了——**不把旧的不完整身份
-/// 猜成某个具体路径**，宁可让它失效。旧行留着不删（清理是另一件事，见设置页的「清缓存」）。
-pub fn cache_provider(endpoint: &str) -> String {
-    format!("{CACHE_NS}|{}", endpoint_key(endpoint))
+/// 身份 = 命名空间 + 服务地址（含路径与路由参数）+ **模型名**。
+///
+/// 命名空间前缀是有意的：1.1 及以前写进 `translation_cache.provider` 的是
+/// `openai:<host>`（丢路径），`ep1` 又丢模型。前缀保证旧行一条都命中不了——
+/// **不把旧的不完整身份猜成某个具体来源**，宁可让它失效。
+/// 旧行留着不删（清理是另一件事，见设置页的「清缓存」）。
+pub fn cache_provider(endpoint: &str, model: &str) -> String {
+    format!("{CACHE_NS}|{}|{}", endpoint_key(endpoint), model_key(model))
+}
+
+/// 缓存身份里的模型名。空值按 `local` 计——与 `post()` 发请求时的兜底同一个规则，
+/// 否则「不填模型」与「填 local」会算出两个身份，同一段译文存两份。
+fn model_key(model: &str) -> &str {
+    let m = model.trim();
+    if m.is_empty() {
+        "local"
+    } else {
+        m
+    }
 }
 
 /// query 里哪些参数是凭据。命中就整对丢弃——**连值一起丢**，不能只删名字。
@@ -320,19 +334,51 @@ fn hash_text(text: &str) -> String {
 
 /// 带缓存的一批翻译：命中就走库，未命中才发请求，回来的写进库。
 ///
-/// 为什么缓存放在 Rust 而不是前端：命中率最高的场景是重复翻同一页（翻回上一页、
-/// 重开一本书），而落库是最省事的持久化；前端只负责显示。
+/// **只给测试用。** 它把「查缓存 → 网络 → 写缓存」挤在一个调用里，调用方必然
+/// 持着数据库连接，网络那 90 秒就在锁里。生产路径是
+/// `commands::translate_texts` 的三段式：查缓存（持锁）→ 网络（放锁）→ 写缓存（持锁）。
+/// 留在测试里，是因为它正好把三个原语按正确顺序串了一遍。
+#[cfg(test)]
 pub fn translate_cached(
     conn: &rusqlite::Connection,
     cfg: &TranslateConfig,
     texts: &[String],
 ) -> Result<TranslateOutcome> {
-    // 读写用同一个身份函数：换成完整端点身份（`ep1|<scheme://host/path?query>`），
-    // 路径不同的两个服务不再共用缓存。旧行（`openai:<host>`）从此一条都命中不了。
-    let provider = cache_provider(&cfg.endpoint);
+    let (hits, misses) = cache_lookup(conn, cfg, texts);
+    if misses.is_empty() {
+        return Ok(combine(hits, &misses, &[], 0));
+    }
+
+    let batch: Vec<String> = misses.iter().map(|&i| texts[i].clone()).collect();
+    let res = translate(cfg, &batch)?;
+    let pairs: Vec<(String, String)> = misses
+        .iter()
+        .enumerate()
+        .map(|(slot, &idx)| {
+            (
+                texts[idx].clone(),
+                res.texts.get(slot).cloned().unwrap_or_default(),
+            )
+        })
+        .collect();
+    let _ = cache_store(conn, cfg, &pairs);
+    Ok(combine(hits, &misses, &res.texts, res.batches))
+}
+
+/// 只查缓存，**不碰网络**。返回（按原顺序的命中，未命中的下标）。
+///
+/// 拆出来是为了让调用方能把「查缓存」与「发请求」放在不同的锁区间里：
+/// 网络最长 90 秒，而 `AppState.db` 是单连接 + `Mutex`，持锁发请求会拖住书架、
+/// 进度保存、标注——那正是任务引擎花了一轮解决的问题，阅读器这条链路也得照做。
+pub fn cache_lookup(
+    conn: &rusqlite::Connection,
+    cfg: &TranslateConfig,
+    texts: &[String],
+) -> (Vec<Option<String>>, Vec<usize>) {
+    let provider = cache_provider(&cfg.endpoint, &cfg.model);
     let kind = cfg.kind.as_str();
     let mode = cfg.mode.as_str();
-    let mut out: Vec<Option<String>> = vec![None; texts.len()];
+    let mut hits: Vec<Option<String>> = vec![None; texts.len()];
     let mut misses: Vec<usize> = Vec::new();
 
     for (i, text) in texts.iter().enumerate() {
@@ -348,37 +394,29 @@ pub fn translate_cached(
             )
             .ok();
         match hit {
-            Some(t) if !t.is_empty() => out[i] = Some(t),
+            Some(t) if !t.is_empty() => hits[i] = Some(t),
             _ => misses.push(i),
         }
     }
+    (hits, misses)
+}
 
-    // 只有未命中的才发请求，回来的按原位置填回去
-    let mut batches = 0;
-    if !misses.is_empty() {
-        let batch: Vec<String> = misses.iter().map(|&i| texts[i].clone()).collect();
-        let res = translate(cfg, &batch)?;
-        batches = res.batches;
-        let pairs: Vec<(String, String)> = misses
-            .iter()
-            .enumerate()
-            .map(|(slot, &idx)| {
-                (
-                    texts[idx].clone(),
-                    res.texts.get(slot).cloned().unwrap_or_default(),
-                )
-            })
-            .collect();
-        let _ = cache_store(conn, cfg, &pairs);
-        for (slot, &idx) in misses.iter().enumerate() {
-            out[idx] = Some(res.texts.get(slot).cloned().unwrap_or_default());
+/// 把「缓存命中」与「这一轮新翻的」拼回与输入等长的结果。
+pub fn combine(
+    mut hits: Vec<Option<String>>,
+    misses: &[usize],
+    translated: &[String],
+    batches: usize,
+) -> TranslateOutcome {
+    for (slot, &idx) in misses.iter().enumerate() {
+        if let Some(slot_val) = hits.get_mut(idx) {
+            *slot_val = Some(translated.get(slot).cloned().unwrap_or_default());
         }
     }
-
-    Ok(TranslateOutcome {
-        texts: out.into_iter().map(|t| t.unwrap_or_default()).collect(),
+    TranslateOutcome {
+        texts: hits.into_iter().map(|t| t.unwrap_or_default()).collect(),
         batches,
-    })
+    }
 }
 
 /// 尽力写缓存，返回写进去的条数。
@@ -391,7 +429,7 @@ pub fn cache_store(
     cfg: &TranslateConfig,
     pairs: &[(String, String)],
 ) -> usize {
-    let provider = cache_provider(&cfg.endpoint);
+    let provider = cache_provider(&cfg.endpoint, &cfg.model);
     let kind = cfg.kind.as_str();
     let mode = cfg.mode.as_str();
     let mut written = 0;
@@ -505,7 +543,9 @@ fn build_prompt(texts: &[String], target: &str, kind: Kind, mode: Mode) -> Strin
             "风格：直译。以词句对应为准，宁可生硬也不改写；\
              人名、地名、专有名词保留原文或在括号里夹注。"
         }
-        Mode::Fluent => "风格：通顺。以中文的表达习惯为准，可以调整语序与断句；同一人物的称谓前后一致。",
+        Mode::Fluent => {
+            "风格：通顺。以中文的表达习惯为准，可以调整语序与断句；同一人物的称谓前后一致。"
+        }
         Mode::Literary => {
             "风格：文学。保留原文的节奏、语气与修辞，不同人物的口吻要能分辨；\
              不要为了顺口丢掉细节。"
@@ -706,6 +746,11 @@ fn parse_lines(raw: &str, want: usize) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// 测试里的缓存身份：与生产同一条函数，少写一个参数
+    fn provider(cfg: &TranslateConfig) -> String {
+        cache_provider(&cfg.endpoint, &cfg.model)
+    }
+
     #[test]
     fn parses_plain_json_array() {
         let got = parse_lines(r#"["你好","再见"]"#, 2);
@@ -881,15 +926,73 @@ mod tests {
     /// **宁可失效，也不把旧的不完整身份猜成某个具体路径**。
     #[test]
     fn cache_provider_separates_paths_and_versions_the_namespace() {
-        let a = cache_provider("http://localhost:5000/service-a/v1/chat/completions");
-        let b = cache_provider("http://localhost:5000/service-b/v1/chat/completions");
+        let a = cache_provider(
+            "http://localhost:5000/service-a/v1/chat/completions",
+            "local",
+        );
+        let b = cache_provider(
+            "http://localhost:5000/service-b/v1/chat/completions",
+            "local",
+        );
         assert_ne!(a, b);
         assert!(
-            a.starts_with("ep1|http://"),
+            a.starts_with("ep2|http://"),
             "身份要能被 SQL 一眼看出是哪套规则算的"
         );
         // 旧格式永远不相等（这是「不做迁移」的依据）
         assert_ne!(a, format!("openai:{}", "localhost:5000"));
+    }
+
+    /// 同一端点换模型 = 另一份译文。不算模型的话，用户切到 deepseek 之后
+    /// 会静默读到 qwen 的输出——错误不会报，只会「感觉翻得不对」。
+    #[test]
+    fn cache_provider_separates_models() {
+        let ep = "http://127.0.0.1:11434/v1/chat/completions";
+        assert_ne!(
+            cache_provider(ep, "qwen2.5:7b"),
+            cache_provider(ep, "deepseek-r1:7b")
+        );
+        // 不填模型与填 local 是同一件事（与发请求时的兜底一致）
+        assert_eq!(cache_provider(ep, ""), cache_provider(ep, "local"));
+        assert_eq!(cache_provider(ep, "  "), cache_provider(ep, "local"));
+    }
+
+    #[test]
+    fn a_translation_saved_under_one_model_is_not_reused_by_another() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init(&conn).unwrap();
+
+        let mut qwen = cfg("http://127.0.0.1:1/v1/chat/completions");
+        qwen.model = "qwen2.5:7b".into();
+        let mut deepseek = qwen.clone();
+        deepseek.model = "deepseek-r1:7b".into();
+
+        conn.execute(
+            "INSERT INTO translation_cache
+               (src_hash, src_lang, tgt_lang, provider, prompt_version,
+                kind, mode, target, created_at)
+             VALUES (?1, '', ?2, ?3, ?4, 'bubble', 'fluent', 'qwen 的译文', 0)",
+            rusqlite::params![
+                hash_text("你好"),
+                qwen.target,
+                provider(&qwen),
+                PROMPT_VERSION
+            ],
+        )
+        .unwrap();
+
+        // 同模型：命中（不发请求）
+        assert_eq!(
+            translate_cached(&conn, &qwen, &["你好".into()])
+                .unwrap()
+                .texts,
+            vec!["qwen 的译文"]
+        );
+        // 换模型：必须当未命中 → 去连死端口 → 报错，绝不能返回上一版模型的输出
+        assert!(
+            translate_cached(&conn, &deepseek, &["你好".into()]).is_err(),
+            "换模型后命中了旧模型的译文"
+        );
     }
 
     #[test]
@@ -904,7 +1007,7 @@ mod tests {
             "INSERT INTO translation_cache
                (src_hash, src_lang, tgt_lang, provider, prompt_version, target, created_at)
              VALUES (?1, '', ?2, ?3, ?4, 'hello', 0)",
-            rusqlite::params![key, c.target, cache_provider(&c.endpoint), PROMPT_VERSION],
+            rusqlite::params![key, c.target, provider(&c), PROMPT_VERSION],
         )
         .unwrap();
 
@@ -934,12 +1037,7 @@ mod tests {
             "INSERT INTO translation_cache
                (src_hash, src_lang, tgt_lang, provider, prompt_version, target, created_at)
              VALUES (?1, '', ?2, ?3, ?4, 'A 的译文', 0)",
-            rusqlite::params![
-                hash_text("你好"),
-                a.target,
-                cache_provider(&a.endpoint),
-                PROMPT_VERSION
-            ],
+            rusqlite::params![hash_text("你好"), a.target, provider(&a), PROMPT_VERSION],
         )
         .unwrap();
 
@@ -956,7 +1054,7 @@ mod tests {
     }
 
     /// 1.1 及以前写进 `translation_cache.provider` 的是 `openai:<host>`（丢路径）。
-    /// 新身份带 `ep1|` 前缀，旧行一条都命中不了——**不猜它是哪个路径的**。
+    /// 新身份带 `ep2|` 前缀，旧行一条都命中不了——**不猜它是哪个路径、哪个模型的**。
     /// 旧行保留不删（清缓存是用户主动的动作，不该被升级顺手做掉）。
     #[test]
     fn legacy_host_only_cache_rows_are_never_reused() {
@@ -998,18 +1096,13 @@ mod tests {
         let mut b = cfg("http://127.0.0.1:1/v1/chat/completions");
         b.api_key = "sk-second".into();
 
-        assert_eq!(cache_provider(&a.endpoint), cache_provider(&b.endpoint));
+        assert_eq!(provider(&a), provider(&b));
 
         conn.execute(
             "INSERT INTO translation_cache
                (src_hash, src_lang, tgt_lang, provider, prompt_version, target, created_at)
              VALUES (?1, '', ?2, ?3, ?4, '译文', 0)",
-            rusqlite::params![
-                hash_text("你好"),
-                a.target,
-                cache_provider(&a.endpoint),
-                PROMPT_VERSION
-            ],
+            rusqlite::params![hash_text("你好"), a.target, provider(&a), PROMPT_VERSION],
         )
         .unwrap();
 
@@ -1037,7 +1130,7 @@ mod tests {
             "INSERT INTO translation_cache
                (src_hash, src_lang, tgt_lang, provider, prompt_version, target, created_at)
              VALUES (?1, '', ?2, ?3, 0, 'old', 0)",
-            rusqlite::params![hash_text("你好"), c.target, cache_provider(&c.endpoint)],
+            rusqlite::params![hash_text("你好"), c.target, provider(&c)],
         )
         .unwrap();
 
@@ -1093,12 +1186,7 @@ mod tests {
                (src_hash, src_lang, tgt_lang, provider, prompt_version,
                 kind, mode, target, created_at)
              VALUES (?1, '', ?2, ?3, ?4, 'bubble', 'fluent', '旧译文', 0)",
-            rusqlite::params![
-                hash_text("你好"),
-                c.target,
-                cache_provider(&c.endpoint),
-                PROMPT_VERSION
-            ],
+            rusqlite::params![hash_text("你好"), c.target, provider(&c), PROMPT_VERSION],
         )
         .unwrap();
 
@@ -1124,12 +1212,7 @@ mod tests {
                (src_hash, src_lang, tgt_lang, provider, prompt_version,
                 kind, mode, target, created_at)
              VALUES (?1, '', ?2, ?3, ?4, 'bubble', 'fluent', '你好', 0)",
-            rusqlite::params![
-                hash_text("你好"),
-                c.target,
-                cache_provider(&c.endpoint),
-                PROMPT_VERSION
-            ],
+            rusqlite::params![hash_text("你好"), c.target, provider(&c), PROMPT_VERSION],
         )
         .unwrap();
 

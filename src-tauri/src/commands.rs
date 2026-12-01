@@ -2476,9 +2476,50 @@ pub fn translate_texts(
         }
     }
 
-    // 缓存命中就不发请求：翻回上一页、重开一本书是最高频的场景
-    let conn = state.db.lock().map_err(|_| AppError::Other("数据库忙".into()))?;
-    crate::translate::translate_cached(&conn, &config, &texts)
+    /*
+     * 三段式：查缓存（持锁）→ 网络（**不持锁**）→ 写缓存（持锁）。
+     *
+     * `AppState.db` 是单连接 + `Mutex`，而网络最长等 90 秒。以前整个
+     * `translate_cached` 都在锁里，一次慢翻译会把书架、进度保存、标注一起拖住。
+     * 任务引擎那边早就按这个形状做了（每批只持锁几十毫秒），阅读器这条链路
+     * 现在对齐——这不是优化，是同一份数据的第二位使用者必须遵守的约束。
+     */
+    let lock = || state.db.lock().map_err(|_| AppError::Other("数据库忙".into()));
+
+    let (hits, misses) = {
+        let conn = lock()?;
+        // 缓存命中就不发请求：翻回上一页、重开一本书是最高频的场景
+        crate::translate::cache_lookup(&conn, &config, &texts)
+    };
+    if misses.is_empty() {
+        return Ok(crate::translate::combine(hits, &misses, &[], 0));
+    }
+
+    let batch: Vec<String> = misses.iter().map(|&i| texts[i].clone()).collect();
+    let res = crate::translate::translate(&config, &batch)?;
+
+    let pairs: Vec<(String, String)> = misses
+        .iter()
+        .enumerate()
+        .map(|(slot, &idx)| {
+            (
+                texts[idx].clone(),
+                res.texts.get(slot).cloned().unwrap_or_default(),
+            )
+        })
+        .collect();
+    {
+        let conn = lock()?;
+        // 缓存是加速层：写失败只该让下一轮重翻，不该让用户看到错误
+        let _ = crate::translate::cache_store(&conn, &config, &pairs);
+    }
+
+    Ok(crate::translate::combine(
+        hits,
+        &misses,
+        &res.texts,
+        res.batches,
+    ))
 }
 
 /// 探测本机的翻译服务。只在用户点「自动检测」时调用——

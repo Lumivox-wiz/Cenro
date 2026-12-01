@@ -8,7 +8,44 @@ on:
   workflow_dispatch:
 
 jobs:
+  # 先把「能不能编译、单测过不过」跑掉，再谈打包。
+  # 以前只有 tauri-action：PR 进来时只要编译通过就绿，README 宣称的上百项
+  # Rust 单测在 CI 里一次都没跑过。
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Type check
+        run: npx tsc --noEmit
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Rust unit tests
+        working-directory: src-tauri
+        run: cargo test --lib
+
+      - name: Rust check (all targets)
+        working-directory: src-tauri
+        run: cargo check --all-targets
+
   build:
+    needs: test
     strategy:
       fail-fast: false
       matrix:
