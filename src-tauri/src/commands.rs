@@ -999,19 +999,32 @@ pub async fn webdav_upload(
 ) -> Result<ExportReport> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::Other("数据库连接不可用".into()))?;
+
+        /*
+         * 锁只包住「拷一份快照」这一下（SQLite 在线备份，毫秒级）。
+         *
+         * 原来整个上传——建远程目录、打 ZIP、fs::read 整个包、PUT——都在这把锁里，
+         * 备份期间书架、进度保存、标注全在排队，UI 看起来就是死了。
+         * 现在锁在同一条语句里就还回去了，后面全是文件与网络。
+         */
+        let snapshot = {
+            let conn = state
+                .db
+                .lock()
+                .map_err(|_| AppError::Other("数据库连接不可用".into()))?;
+            backup::snapshot_to_temp(&conn)?
+        };
+
         let report = backup::webdav_upload(
-            &conn,
+            &snapshot,
             &state.cover_dir,
             &config,
             include_covers,
             include_private,
             APP_VERSION,
-        )?;
-        drop(conn);
+        );
+        let _ = std::fs::remove_file(&snapshot);
+        let report = report?;
 
         // 顺手把地址与账号存下来：下次打开设置不用重填
         let mut saved = backup::load_config(&state.data_dir);
@@ -2353,13 +2366,30 @@ pub struct OcrPageResult {
 
 /// 识别一页并落库。`jpeg` 是 base64（前端 `canvas.toDataURL` 去掉前缀后的部分）。
 #[tauri::command]
-pub fn ocr_page(
-    state: State<'_, AppState>,
+pub async fn ocr_page(
+    app: AppHandle,
+    id: String,
+    page: i64,
+    jpeg: String,
+) -> Result<OcrPageResult> {
+    /*
+     * 必须挪出主线程：base64 解码 + 解码位图 + 推理是几百毫秒的纯 CPU，
+     * 同步 command 会在这段时间冻住整个界面（翻页、滚动全停）。
+     * 项目里 scan / backup / webdav 早就是这个写法，这里是遗留的漏网。
+     */
+    tauri::async_runtime::spawn_blocking(move || ocr_page_blocking(app, id, page, jpeg))
+        .await
+        .map_err(|e| AppError::Other(format!("识图任务失败：{e}")))?
+}
+
+fn ocr_page_blocking(
+    app: AppHandle,
     id: String,
     page: i64,
     jpeg: String,
 ) -> Result<OcrPageResult> {
     use base64::Engine as _;
+    let state = app.state::<AppState>();
     visible_book(&state, &id)?;
 
     let bytes = base64::engine::general_purpose::STANDARD

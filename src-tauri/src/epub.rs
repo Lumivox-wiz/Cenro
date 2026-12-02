@@ -25,8 +25,8 @@ pub struct EpubMeta {
 
 fn read_text(archive: &mut ZipArchive<File>, name: &str) -> Result<String> {
     let mut entry = archive.by_name(name)?;
-    let mut buf = Vec::with_capacity(entry.size() as usize);
-    entry.read_to_end(&mut buf)?;
+    let declared = entry.size();
+    let mut buf = crate::util::read_entry_limited(&mut entry, declared, name)?;
     let (text, _) = crate::util::decode_text(&buf);
     Ok(text)
 }
@@ -209,9 +209,8 @@ pub fn resource(
         href.replace("%20", " ")
     };
     let mut entry = archive.by_name(&name)?;
-
-    let mut buf = Vec::with_capacity(entry.size() as usize);
-    entry.read_to_end(&mut buf)?;
+    let declared = entry.size();
+    let mut buf = crate::util::read_entry_limited(&mut entry, declared, &name)?;
     std::fs::write(&out, &buf)?;
     Ok(out)
 }

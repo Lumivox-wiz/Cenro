@@ -558,8 +558,8 @@ pub fn export_bilingual(
         let mut entry = src.by_index(i)?;
         let name = entry.name()?.to_string();
         let method = entry.compression();
-        let mut buf = Vec::with_capacity(entry.size() as usize);
-        entry.read_to_end(&mut buf)?;
+        let declared = entry.size();
+        let mut buf = crate::util::read_entry_limited(&mut entry, declared, &name)?;
         entries.push((name, method, buf));
     }
     drop(src);

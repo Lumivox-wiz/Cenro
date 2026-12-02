@@ -139,28 +139,36 @@ pub fn scope(conn: &Connection) -> Result<BackupScope> {
 /// 隐私书的排除是在**快照副本上**做的：`Connection::backup` 只能整库复制，
 /// 没有「按行导出」这回事。所以先把库拍进临时文件，再在那个独占副本里
 /// `DELETE FROM books WHERE private = 1`，然后是压缩。原始库一个字节都不动。
-pub fn export(
-    conn: &Connection,
+/// 锁内只做这一件事：把库拷成临时文件。
+///
+/// SQLite 的在线备份是页拷贝，毫秒级；此后读封面、打 ZIP、传网络全在锁外做。
+/// 这条边界是为了让「备份期间 UI 假死」不再发生——之前整个上传过程都拿着锁。
+pub fn snapshot_to_temp(conn: &Connection) -> Result<PathBuf> {
+    let tmp = temp_path("cenro-snapshot", "db");
+    let _ = std::fs::remove_file(&tmp);
+    conn.backup("main", &tmp, None::<fn(rusqlite::backup::Progress)>)?;
+    Ok(tmp)
+}
+
+/// 从快照文件打包。**调用方必须已经放掉数据库锁**，这里只碰文件。
+pub fn export_from_snapshot(
+    tmp_db: &Path,
     cover_dir: &Path,
     target: &Path,
     include_covers: bool,
     include_private: bool,
     app_version: &str,
 ) -> Result<ExportReport> {
+    before_io();
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
 
     let created_at = now_ts();
 
-    // 1. 数据库快照落到临时文件
-    let tmp_db = temp_path("cenro-snapshot", "db");
-    let _ = std::fs::remove_file(&tmp_db);
-    conn.backup("main", &tmp_db, None::<fn(rusqlite::backup::Progress)>)?;
-
     // 2. 按需剔除隐私书（只动副本）
     let result = (|| -> Result<(i64, i64, Vec<PathBuf>)> {
-        let snapshot = Connection::open(&tmp_db)?;
+        let snapshot = Connection::open(tmp_db)?;
         if !include_private {
             /*
              * 先删标注再删书：快照是**新开的连接**，`foreign_keys` 默认关闭，
@@ -195,13 +203,7 @@ pub fn export(
         Ok((books, private_books, covers))
     })();
 
-    let (books, private_books, covers) = match result {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp_db);
-            return Err(e);
-        }
-    };
+    let (books, private_books, covers) = result?;
 
     let manifest = Manifest {
         app: BACKUP_APP.into(),
@@ -214,9 +216,7 @@ pub fn export(
         platform: std::env::consts::OS.to_string(),
     };
 
-    let written = write_zip(target, &tmp_db, &covers, &manifest);
-    let _ = std::fs::remove_file(&tmp_db);
-    written?;
+    write_zip(target, tmp_db, &covers, &manifest)?;
 
     let bytes = std::fs::metadata(target).map(|m| m.len()).unwrap_or(0);
     Ok(ExportReport {
@@ -227,6 +227,50 @@ pub fn export(
         private_books,
         created_at,
     })
+}
+
+/// 本地导出：快照 + 打包。锁的持有者应当只在取快照那一瞬间持有它。
+pub fn export(
+    conn: &Connection,
+    cover_dir: &Path,
+    target: &Path,
+    include_covers: bool,
+    include_private: bool,
+    app_version: &str,
+) -> Result<ExportReport> {
+    let snap = snapshot_to_temp(conn)?;
+    let out = export_from_snapshot(&snap, cover_dir, target, include_covers, include_private, app_version);
+    let _ = std::fs::remove_file(&snap);
+    out
+}
+
+/* ---------------- 测试交错点 ---------------- */
+
+// 与 epub_export 的同名钩子一个用途：钉住「锁已放、IO 未开始」那一瞬，
+// 验证别的线程这时候能拿到数据库锁。
+#[cfg(test)]
+std::thread_local! {
+    static BEFORE_IO: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_before_io_hook(f: impl Fn() + 'static) {
+    BEFORE_IO.with(|slot| *slot.borrow_mut() = Some(Box::new(f)));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_before_io_hook() {
+    BEFORE_IO.with(|slot| *slot.borrow_mut() = None);
+}
+
+fn before_io() {
+    #[cfg(test)]
+    BEFORE_IO.with(|slot| {
+        if let Some(f) = slot.borrow().as_ref() {
+            f();
+        }
+    });
 }
 
 /// 收集封面：只取 `{book_id}.jpg` 且 id 仍在包内的那些。
@@ -845,7 +889,7 @@ pub fn webdav_test(cfg: &WebdavConfig) -> Result<String> {
 
 /// 备份并上传。返回远端地址。
 pub fn webdav_upload(
-    conn: &Connection,
+    snapshot: &Path,
     cover_dir: &Path,
     cfg: &WebdavConfig,
     include_covers: bool,
@@ -860,8 +904,8 @@ pub fn webdav_upload(
     let tmp = temp_path("cenro-upload", "dir");
     std::fs::create_dir_all(&tmp)?;
     let archive = tmp.join(&name);
-    let report = export(
-        conn,
+    let report = export_from_snapshot(
+        snapshot,
         cover_dir,
         &archive,
         include_covers,
@@ -1309,6 +1353,54 @@ mod tests {
     /// 需要外部服务，默认跳过。本地用法：
     /// `python scripts/dav-test-server.py /tmp/dav 8765`
     /// `CENRO_DAV_URL=http://127.0.0.1:8765/dav cargo test --lib webdav_smoke -- --ignored`
+    /// 打包与上传期间不能持有数据库锁。
+    ///
+    /// 这是 A1 的守护点：命令层现在「锁内只取快照」，随后把快照交给
+    /// `export_from_snapshot`。钩子钉在快照之后的第一个 IO 点上，
+    /// 另一个线程在这时抢锁——抢不到说明又有人把 IO 圈回锁里了。
+    #[test]
+    fn export_keeps_db_lock_released_during_io() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier, Mutex};
+        use std::time::{Duration, Instant};
+
+        let dir = temp_dir("lock-scope");
+        let covers = dir.join("covers");
+        std::fs::create_dir_all(&covers).unwrap();
+        std::fs::write(covers.join("b1.jpg"), b"fake-jpeg").unwrap();
+
+        let db = Arc::new(Mutex::new(seeded_db(&dir)));
+        // 锁内：只允许做这一件事
+        let snap = {
+            let conn = db.lock().unwrap();
+            snapshot_to_temp(&conn).unwrap()
+        };
+
+        let barrier = Arc::new(Barrier::new(2));
+        let hook_barrier = Arc::clone(&barrier);
+        set_before_io_hook(move || {
+            hook_barrier.wait();
+            std::thread::sleep(Duration::from_millis(200));
+        });
+
+        let check_db = Arc::clone(&db);
+        let got = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&got);
+        let checker = std::thread::spawn(move || {
+            barrier.wait();
+            let start = Instant::now();
+            let _guard = check_db.lock().unwrap();
+            flag.store(start.elapsed() < Duration::from_millis(100), Ordering::SeqCst);
+        });
+
+        export_from_snapshot(&snap, &covers, &dir.join("out.zip"), true, false, "0.0.0-test")
+            .unwrap();
+        checker.join().unwrap();
+        clear_before_io_hook();
+
+        assert!(got.load(Ordering::SeqCst), "打包期间数据库锁没放开");
+    }
+
     #[test]
     #[ignore]
     fn webdav_smoke() {
@@ -1332,7 +1424,8 @@ mod tests {
         let msg = webdav_test(&cfg).unwrap();
         assert!(msg.contains("连接成功"), "{msg}");
 
-        let first = webdav_upload(&conn, &covers, &cfg, true, false, "0.0.0-test").unwrap();
+        let snap = snapshot_to_temp(&conn).unwrap();
+        let first = webdav_upload(&snap, &covers, &cfg, true, false, "0.0.0-test").unwrap();
         assert_eq!(first.books, 1);
         assert!(first.path.ends_with(".zip"), "{}", first.path);
 
@@ -1342,7 +1435,8 @@ mod tests {
 
         // 秒级时间戳：等一秒才有第二个文件名
         std::thread::sleep(std::time::Duration::from_millis(1100));
-        webdav_upload(&conn, &covers, &cfg, true, false, "0.0.0-test").unwrap();
+        let snap = snapshot_to_temp(&conn).unwrap();
+        webdav_upload(&snap, &covers, &cfg, true, false, "0.0.0-test").unwrap();
         let files = webdav_list(&cfg).unwrap();
         assert_eq!(files.len(), 1, "keep=1 应当把旧的那份清掉");
 

@@ -380,7 +380,10 @@ pub fn page_path(
                 .ok_or_else(|| AppError::Other(format!("页面不存在：{name}")))?;
             let mut file = File::open(source)?;
             file.seek(SeekFrom::Start(entry.offset))?;
+            // size 来自中央目录，不可信：先挡掉畸形值再分配
+            crate::util::check_entry_size(entry.size, name)?;
             let mut buf = vec![0u8; entry.size as usize];
+            file.seek(SeekFrom::Start(entry.offset))?;
             file.read_exact(&mut buf)?;
             let mut writer = File::create(&out)?;
             writer.write_all(&buf)?;
@@ -394,8 +397,8 @@ pub fn page_path(
             let file = File::open(source)?;
             let mut archive = ZipArchive::new(file)?;
             let mut entry = archive.by_name(name)?;
-            let mut buf = Vec::with_capacity(entry.size() as usize);
-            entry.read_to_end(&mut buf)?;
+            let declared = entry.size();
+            let buf = crate::util::read_entry_limited(&mut entry, declared, name)?;
             std::fs::write(&out, &buf)?;
             Ok(out)
         }
