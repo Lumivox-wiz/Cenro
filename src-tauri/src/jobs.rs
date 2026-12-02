@@ -1034,26 +1034,26 @@ pub fn delete(conn: &Connection, leases: &Leases, id: &str) -> Result<DeleteOutc
 
 /* ---------------- 删书的闸门 ---------------- */
 
-/// 这本书里**正被 worker 占着**的任务 id。
+/// 这本书里**不能被静默级联掉**的任务：活跃状态或墓碑。
 ///
-/// 查询**不过滤 `deleted_at`**：墓碑也是这本书的任务，必须参与判定——上一版就是因为
-/// 查询条件自带 `deleted_at IS NULL`，第二次删书「看不见」第一次写下的墓碑，
-/// 直接级联把仍被使用的任务卷走了。
-pub fn leased_jobs_of_book(
-    conn: &Connection,
-    leases: &Leases,
-    book_id: &str,
-) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare("SELECT id FROM translation_jobs WHERE book_id = ?1")?;
+/// 只看「持租约」是不够的：create 与删书并发时，如果 create 先赢，新任务还是
+/// `queued`、没有租约，闸门看不见它 → `DELETE books` 外键级联把刚建的任务一起卷走。
+/// 用户看到的是「提交了翻译，什么也没发生」。
+///
+/// 持租约与否由调用方（命令层）再判：持租约的置墓碑等 `deleted` 事件，
+/// 其余当场删，但本次仍返回 cancelling 让前端重试一次，绝不本次就删书。
+pub fn active_jobs_of_book(conn: &Connection, book_id: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT id FROM translation_jobs
+          WHERE book_id = ?1
+            AND (deleted_at IS NOT NULL OR status IN ('queued', 'running', 'paused'))",
+    )?;
     let ids = stmt.query_map(params![book_id], |r| r.get::<_, String>(0))?;
-    let mut busy = Vec::new();
+    let mut out = Vec::new();
     for id in ids {
-        let id = id?;
-        if leases.contains_key(&id) {
-            busy.push(id);
-        }
+        out.push(id?);
     }
-    Ok(busy)
+    Ok(out)
 }
 
 /// 给这些任务置墓碑（幂等）。worker 在批次边界看到墓碑后会自己删掉自己，
@@ -2146,16 +2146,16 @@ mod tests {
         )
         .unwrap();
 
-        // 已被置墓碑、且持租约：仍然算「忙」，第二次调用也一样
-        let busy = leased_jobs_of_book(&conn, &leases_with(&[out.job.id.as_str()]), "b1").unwrap();
+        // 墓碑是这本书的任务，第二次调用也必须看得见——上一版就在这里绕过闸门
+        let busy = active_jobs_of_book(&conn, "b1").unwrap();
         assert_eq!(busy, vec![out.job.id.clone()]);
-        let busy2 = leased_jobs_of_book(&conn, &leases_with(&[out.job.id.as_str()]), "b1").unwrap();
+        let busy2 = active_jobs_of_book(&conn, "b1").unwrap();
         assert_eq!(busy2, busy);
 
-        // 没有租约时不算忙——含「停机遗留 running」那种情况
-        assert!(leased_jobs_of_book(&conn, &no_leases(), "b1")
-            .unwrap()
-            .is_empty());
+        // 终态且没有墓碑的任务不参与闸门
+        add_job(&conn, "done", "b1", JobStatus::Completed, "hdone");
+        let busy3 = active_jobs_of_book(&conn, "b1").unwrap();
+        assert_eq!(busy3, vec![out.job.id.clone()]);
 
         // 置墓碑可以重复调用，不覆盖原有时间
         mark_deleting(&conn, &[out.job.id.clone()]).unwrap();
@@ -2181,8 +2181,8 @@ mod tests {
         )
         .unwrap();
 
-        // 第一次：有任务持租约
-        let busy = leased_jobs_of_book(&conn, &leases_with(&[out.job.id.as_str()]), "b1").unwrap();
+        // 第一次：有活跃任务（哪怕还没被 worker 抢到）
+        let busy = active_jobs_of_book(&conn, "b1").unwrap();
         assert_eq!(busy.len(), 1);
         mark_deleting(&conn, &busy).unwrap();
 
@@ -2192,8 +2192,10 @@ mod tests {
         assert_eq!(books, 1, "第一次不能删书");
         assert_eq!(read_status(&conn, &out.job.id).unwrap(), JobStatus::Queued);
 
-        // 第二次：worker 收工，租约已释放
-        let busy = leased_jobs_of_book(&conn, &no_leases(), "b1").unwrap();
+        // 第二次：worker 看到墓碑后自删，闸门才放行
+        conn.execute("DELETE FROM translation_jobs WHERE id = ?1", [&out.job.id])
+            .unwrap();
+        let busy = active_jobs_of_book(&conn, "b1").unwrap();
         assert!(busy.is_empty());
         {
             // 命令层此时才删任务行，再删书（外键级联兜底）
@@ -2357,5 +2359,177 @@ mod tests {
         };
         let err = validate_new_batches(&[batch]).unwrap_err().to_string();
         assert!(err.contains("超过单次请求上限"), "实际错误：{err}");
+    }
+
+    /* ---------------- P1.2.5：删书闸门与恢复 ---------------- */
+
+    #[test]
+    fn book_gate_with_mixed_states_keeps_only_the_leased_job() {
+        let conn = conn_with_book("b1");
+        add_job(&conn, "q", "b1", JobStatus::Queued, "hq");
+        add_job(&conn, "p", "b1", JobStatus::Paused, "hp");
+        add_job(&conn, "r", "b1", JobStatus::Running, "hr");
+        add_job(&conn, "f", "b1", JobStatus::Failed, "hf");
+
+        // 只有持租约的那条参与「等等再删」；其余由命令层直接删
+        let all = active_jobs_of_book(&conn, "b1").unwrap();
+        // failed 是终态且没租约，不参与闸门；其余三条都在
+        assert_eq!(all.len(), 3);
+        // 只有持租约的那条需要等 worker；其余当场删
+        let busy: Vec<String> = all
+            .into_iter()
+            .filter(|id| leases_with(&["r"]).contains_key(id))
+            .collect();
+        assert_eq!(busy, vec!["r".to_string()]);
+        mark_deleting(&conn, &busy).unwrap();
+
+        // 第二次调用不能因为墓碑而「看不见」它（上一版就是这里绕过闸门）
+        let again = active_jobs_of_book(&conn, "b1").unwrap();
+        assert_eq!(again.len(), 3);
+        let at1: i64 = conn
+            .query_row(
+                "SELECT deleted_at FROM translation_jobs WHERE id = 'r'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        mark_deleting(&conn, &again).unwrap();
+        let at2: i64 = conn
+            .query_row(
+                "SELECT deleted_at FROM translation_jobs WHERE id = 'r'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(at1, at2, "墓碑时间不该被重复置位覆盖");
+
+        let left: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM translation_jobs WHERE book_id = 'b1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 4, "闸门阶段谁都不能删行");
+    }
+
+    /// 两种合法交错都必须成立：要么 create 先、闸门看得见新任务；
+    /// 要么闸门先、create 撞外键失败。绝不出现「创建成功又被静默级联」。
+    #[test]
+    fn create_and_book_gate_never_silently_cascade() {
+        for round in 0..20 {
+            let conn = std::sync::Arc::new(std::sync::Mutex::new(conn_with_book("b1")));
+            let runtime = std::sync::Arc::new(JobRuntime::new());
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+
+            let a_conn = std::sync::Arc::clone(&conn);
+            let a_runtime = std::sync::Arc::clone(&runtime);
+            let a_barrier = std::sync::Arc::clone(&barrier);
+            let creator = std::thread::spawn(move || {
+                a_barrier.wait();
+                let leases = a_runtime.lifecycle.lock();
+                let c = a_conn.lock().unwrap();
+                create(
+                    &c,
+                    &leases,
+                    input("b1", "简体中文", vec![batch(r#"["x"]"#)]),
+                )
+                .map(|o| o.created)
+                .ok()
+            });
+
+            let b_conn = std::sync::Arc::clone(&conn);
+            let b_runtime = std::sync::Arc::clone(&runtime);
+            let b_barrier = std::sync::Arc::clone(&barrier);
+            let deleter = std::thread::spawn(move || {
+                b_barrier.wait();
+                let leases = b_runtime.lifecycle.lock();
+                let c = b_conn.lock().unwrap();
+                let active = active_jobs_of_book(&c, "b1").unwrap();
+                if active.is_empty() {
+                    c.execute("DELETE FROM books WHERE id = 'b1'", []).unwrap();
+                    true
+                } else {
+                    for job in &active {
+                        if leases.contains_key(job) {
+                            mark_deleting(&c, std::slice::from_ref(job)).unwrap();
+                        } else {
+                            c.execute("DELETE FROM translation_jobs WHERE id = ?1", [job])
+                                .unwrap();
+                        }
+                    }
+                    // 本次绝不删书；前端重试一次才删（设计 5.1.2 的两步）
+                    false
+                }
+            });
+
+            let created = creator.join().unwrap();
+            let book_deleted = deleter.join().unwrap();
+            assert!(
+                !(created == Some(true) && book_deleted),
+                "第 {round} 轮：创建成功又被静默级联"
+            );
+        }
+    }
+
+    /// 崩溃在「译文写完但状态还没提交」：恢复后回待办，已写的文本与 attempts 都保留。
+    #[test]
+    fn recovery_preserves_text_written_before_the_crash() {
+        let conn = conn_with_book("b1");
+        add_job(&conn, "j1", "b1", JobStatus::Running, "h1");
+        seed_batch(&conn, "j1", 0, "running", 2);
+        conn.execute(
+            "UPDATE translation_job_batches SET translated_text = '[\"甲\"]'
+              WHERE job_id = 'j1' AND seq = 0",
+            [],
+        )
+        .unwrap();
+
+        let report = recover_after_restart(&conn).unwrap();
+        assert_eq!(report.requeued, 1);
+        let (status, attempts, text): (String, i64, Option<String>) = conn
+            .query_row(
+                "SELECT status, attempts, translated_text FROM translation_job_batches
+                  WHERE job_id = 'j1' AND seq = 0",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "pending");
+        assert_eq!(attempts, 2, "已经计入的请求数不能因为崩溃清零");
+        assert_eq!(text.as_deref(), Some(r#"["甲"]"#), "已写的译文不能被抹掉");
+    }
+
+    #[test]
+    fn clearing_the_cache_does_not_touch_job_results() {
+        let conn = conn_with_book("b1");
+        add_job(&conn, "j1", "b1", JobStatus::Completed, "h1");
+        seed_batch(&conn, "j1", 0, "completed", 1);
+        conn.execute(
+            "UPDATE translation_job_batches SET translated_text = '[\"甲\"]'
+              WHERE job_id = 'j1'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO translation_cache
+               (src_hash, src_lang, tgt_lang, provider, prompt_version, kind, mode,
+                target, created_at)
+             VALUES ('h', '', '简体中文', 'ep2|x|local', 2, 'prose', 'fluent', '甲', 0)",
+            [],
+        )
+        .unwrap();
+
+        conn.execute("DELETE FROM translation_cache", []).unwrap();
+
+        let (status, text): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, translated_text FROM translation_job_batches WHERE job_id = 'j1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "completed");
+        assert_eq!(text.as_deref(), Some(r#"["甲"]"#));
     }
 }

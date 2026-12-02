@@ -6,6 +6,7 @@ mod comic;
 mod cover;
 mod docx;
 mod epub;
+mod epub_export;
 mod fb2;
 mod html;
 mod license;
@@ -463,6 +464,7 @@ pub fn run() {
             commands::ocr_blocks,
             commands::translate_texts,
             commands::probe_translation_services,
+            commands::export_bilingual_epub,
             commands::create_translation_job,
             commands::get_translation_job,
             commands::list_translation_jobs,

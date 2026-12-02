@@ -872,6 +872,53 @@ export default function App() {
 
   const activeJobCount = useMemo(() => jobs.filter(isActiveJob).length, [jobs]);
 
+  /**
+   * 删书重试。
+   *
+   * 后端第一次遇到活跃任务时：**持租约的置墓碑、没租约的当场删**，然后返回
+   * `cancelling_jobs`，本次不删书。没租约的任务不会发 `deleted` 事件，
+   * 光等事件会永远卡住——所以这里定时重试一次； worker 收工后第二次就能删掉。
+   */
+  const removeBookWithRetry = useCallback(
+    async (book: Book, deleteFile: boolean, attempt = 0): Promise<{
+      file_trashed: boolean;
+      pending: boolean;
+      removed_copy: boolean;
+      cancelling_jobs: string[];
+    }> => {
+      const report = await api.removeBook(book.id, deleteFile);
+      if (report.cancelling_jobs.length > 0 && attempt < 1) {
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 700));
+        return removeBookWithRetry(book, deleteFile, attempt + 1);
+      }
+      return report;
+    },
+    [],
+  );
+
+  /** 双语 EPUB 导出。只写文件，不导入书架——「导出」不该偷偷改书库 */
+  const exportBilingual = useCallback(async (jobId: string) => {
+    if (IS_MOBILE) {
+      pushToast("移动端没有文件夹选择器，导出请到电脑上操作", "danger");
+      return;
+    }
+    try {
+      const dir = await openDialog({
+        directory: true,
+        multiple: false,
+        title: "双语 EPUB 导出到哪个文件夹",
+      });
+      if (typeof dir !== "string") return;
+      const report = await jobApi.exportBilingual(jobId, dir);
+      const name = report.path.split(/[\\/]/).pop() ?? report.path;
+      const parts = [`已导出 ${name}（${report.chapters} 章 / ${report.blocks} 段）`];
+      if (report.skipped > 0) parts.push(`${report.skipped} 段原文不一致已跳过`);
+      pushToast(parts.join("，"), "info");
+    } catch (e) {
+      pushToast(errorText(e), "danger");
+    }
+  }, []);
+
   /** 任务面板里显示书名用。找不到（书刚被删）就给一句中性描述 */
   const bookTitleOf = useCallback(
     (id: string) => books.find((b) => b.id === id)?.title ?? "已移除的书",
@@ -1046,7 +1093,7 @@ export default function App() {
       // 单文件导入的书，根就是文件本身；删记录时会把根一并清掉，撤销要重新登记
       const wasRoot = roots.some((root) => root.path === book.path);
       try {
-        const report = await api.removeBook(book.id, false);
+        const report = await removeBookWithRetry(book, false);
         /*
          * 有翻译任务正在用这本书：后端什么都没动（文件、记录都还在），
          * 只给运行中的任务写了墓碑。这里如实说一句，别让用户以为移除成功了。
@@ -1099,7 +1146,7 @@ export default function App() {
     }
     setPendingDelete(null);
     try {
-      const report = await api.removeBook(book.id, true);
+      const report = await removeBookWithRetry(book, true);
       if (report.cancelling_jobs.length > 0) {
         // 文件没进回收站、记录也没删——和「删除成功」必须区分开
         pushToast(`「${book.title}」有翻译任务正在收尾，稍后再删除`, "info");
@@ -1698,6 +1745,7 @@ export default function App() {
           worker={worker}
           bookTitle={bookTitleOf}
           onChanged={refreshJobs}
+          onExport={exportBilingual}
         />
       )}
 

@@ -499,7 +499,21 @@ export const jobApi = {
   worker: () => invoke<WorkerStatus>("get_translation_worker_status"),
   /** 逐批原文与译文。只在打开「读译文」时调，不要放进列表刷新里 */
   text: (id: string) => invoke<JobBatchText[]>("translation_job_text", { id }),
+  /** 把这本书所有任务里译完的批次汇成一本双语 EPUB，写到用户挑的目录 */
+  exportBilingual: (jobId: string, dir: string) =>
+    invoke<BilingualExportReport>("export_bilingual_epub", { jobId, dir }),
 };
+
+export interface BilingualExportReport {
+  /** 新文件的完整路径，不自动导入书架 */
+  path: string;
+  chapters: number;
+  blocks: number;
+  /** 原文与任务记录不一致而跳过的段数 */
+  skipped: number;
+  job_count: number;
+  warnings: string[];
+}
 
 export const licenseApi = {
   /**

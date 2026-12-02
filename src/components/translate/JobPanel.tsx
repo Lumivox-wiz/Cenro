@@ -18,6 +18,8 @@ interface Props {
   bookTitle: (id: string) => string;
   /** 任何改动之后重新拉一次——进度会被事件覆盖，但 finished_at 只有查库才有 */
   onChanged: () => void | Promise<void>;
+  /** 导出这本书的双语 EPUB。App 层负责挑目录与提示结果 */
+  onExport: (jobId: string) => Promise<void>;
 }
 
 /**
@@ -29,7 +31,15 @@ interface Props {
  *
  * 关闭时整棵卸载（App 里条件渲染），所以焦点陷阱与 Esc 都是干净的。
  */
-export default function JobPanel({ open, onClose, jobs, worker, bookTitle, onChanged }: Props) {
+export default function JobPanel({
+  open,
+  onClose,
+  jobs,
+  worker,
+  bookTitle,
+  onChanged,
+  onExport,
+}: Props) {
   const trap = useFocusTrap(open);
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -60,6 +70,16 @@ export default function JobPanel({ open, onClose, jobs, worker, bookTitle, onCha
       await onChanged();
     } catch (e) {
       setNotice(errorText(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  /** 从任一任务卡片导出都是整本书：后端按它的 book_id 汇总所有任务 */
+  const exportBilingual = async (job: JobSummary) => {
+    setBusy(job.id);
+    try {
+      await onExport(job.id);
     } finally {
       setBusy(null);
     }
@@ -220,6 +240,16 @@ export default function JobPanel({ open, onClose, jobs, worker, bookTitle, onCha
                       {job.completed > 0 && (
                         <button className="btn btn-ghost" onClick={() => void openText(job)}>
                           读译文
+                        </button>
+                      )}
+                      {job.completed > 0 && (
+                        <button
+                          className="btn btn-ghost"
+                          disabled={pending}
+                          onClick={() => void exportBilingual(job)}
+                          title="导出这本书所有任务里译完的章节，生成一本新的双语 EPUB"
+                        >
+                          导出双语
                         </button>
                       )}
                       <button

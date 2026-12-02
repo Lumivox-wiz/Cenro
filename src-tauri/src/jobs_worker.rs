@@ -198,6 +198,14 @@ impl JobWorker {
             let mut leases = self.runtime.lifecycle.lock();
             match self.db(|c| claim(c, &job_id)) {
                 Ok(1) => {
+                    /*
+                     * 测试专用交错点：数据库已经是 running、租约还没登记。
+                     * 真实命令拿的是同一把生命周期锁，不可能观察到这个瞬间；
+                     * 但只有把这一瞬钉住，才能证明「命令会阻塞在锁上而不是硬删任务」。
+                     * 生产构建里是空函数，多一点调用开销都没有。
+                     */
+                    #[cfg(test)]
+                    after_claim_hook(&job_id);
                     leases.insert(job_id.clone(), Instant::now());
                     self.runtime.install_control(&job_id, Arc::clone(&control));
                     true
@@ -571,6 +579,53 @@ impl JobWorker {
 
 /// 租约 + 控制块的 RAII 包装。
 ///
+/* ---------------- 测试交错点 ---------------- */
+
+/*
+ * **thread_local，不是全局 static。**
+ * 并行测试里几乎所有 fixture 都用 `j1` 当 id；全局钩子会让一条测试把 Barrier
+ * 插进另一条测试的抢占路径，表现是整个 test binary 卡死（踩过一次）。
+ * 线程局部天然隔离，钩子只在设置它的那条测试线程里生效。
+ */
+#[cfg(test)]
+struct ClaimHook {
+    job_id: String,
+    f: Box<dyn Fn()>,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_CLAIM: std::cell::RefCell<Option<ClaimHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_after_claim_hook(job_id: &str, f: impl Fn() + 'static) {
+    AFTER_CLAIM.with(|slot| {
+        *slot.borrow_mut() = Some(ClaimHook {
+            job_id: job_id.to_string(),
+            f: Box::new(f),
+        });
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn clear_after_claim_hook(job_id: &str) {
+    AFTER_CLAIM.with(|slot| {
+        if slot.borrow().as_ref().is_some_and(|h| h.job_id == job_id) {
+            *slot.borrow_mut() = None;
+        }
+    });
+}
+
+#[cfg(test)]
+fn after_claim_hook(job_id: &str) {
+    AFTER_CLAIM.with(|slot| {
+        if let Some(hook) = slot.borrow().as_ref().filter(|h| h.job_id == job_id) {
+            (hook.f)();
+        }
+    });
+}
+
 /// `LeaseGuard` 只负责租约；控制块是这一层加的，所以两者一起在 `Drop` 里清掉。
 /// 少清一样的话，用户会看到「这个任务永远显示正在收尾」。
 struct HoldGuard {
@@ -841,6 +896,12 @@ mod tests {
             self.db.lock().unwrap()
         }
 
+        /// 第二个连接：模拟命令层从别处删任务 / 改状态。
+        /// 必须是真文件库，`Connection::open_in_memory()` 之间不共享数据。
+        fn other_conn(&self) -> Connection {
+            crate::db::open(&self.dir.join("test.db")).unwrap()
+        }
+
         fn seed_job(&self, job_id: &str, endpoint: &str, batches: &[&[&str]]) {
             let config = serde_json::json!({
                 "endpoint": endpoint,
@@ -952,6 +1013,11 @@ mod tests {
     }
 
     fn server(responses: Vec<(u16, String)>) -> Server {
+        server_with_delay(responses, Duration::from_millis(0))
+    }
+
+    /// 慢服务：用来把 worker 卡在网络请求里，测试「在途时用户点暂停/取消」。
+    fn server_with_delay(responses: Vec<(u16, String)>, delay: Duration) -> Server {
         assert!(!responses.is_empty());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -966,6 +1032,9 @@ mod tests {
                     .cloned()
                     .unwrap_or_else(|| responses[responses.len() - 1].clone());
                 drain_request(&mut s);
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
                 let head = format!(
                     "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
                      Content-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1284,5 +1353,272 @@ mod tests {
             fx.sink.statuses().last().map(String::as_str),
             Some("halted")
         );
+
+        // 停机时 LeaseGuard 必须已经释放，否则用户会卡在「正在收尾」永远删不掉
+        assert!(!fx.runtime.lifecycle.holds("j1"));
+        assert!(fx.runtime.control_of("j1").is_none());
+        // 先解除只读，否则这一笔删除本身也会被 query_only 挡住
+        fx.conn().execute_batch("PRAGMA query_only = OFF").unwrap();
+        let outcome = {
+            let leases = fx.runtime.lifecycle.lock();
+            jobs::delete(&fx.conn(), &leases, "j1").unwrap()
+        };
+        assert!(outcome.deleted, "停机遗留的 running 必须能直接硬删");
+    }
+
+    /* ---------------- P1.2.5：并发与恢复 ---------------- */
+
+    /// 最容易出的竞态：数据库已改成 running、租约还没登记。
+    /// 命令层与 worker 抢的是同一把生命周期锁，所以它**不可能**观察到这个窗口——
+    /// 这条测试用钩子把那一瞬钉住，验证命令确实阻塞到租约登记之后才做判断。
+    #[test]
+    fn deleting_during_the_claim_window_uses_the_tombstone_instead_of_hard_delete() {
+        let fx = Fixture::new();
+        let srv = server(vec![(200, ok_body(&["甲"]))]);
+        fx.seed_job("j1", &srv.url, &[&["a"], &["b"]]);
+
+        let in_window = Arc::new(std::sync::Barrier::new(2));
+        let seen = Arc::clone(&in_window);
+        set_after_claim_hook("j1", move || {
+            seen.wait();
+            // 给删除线程时间撞在生命周期锁上
+            std::thread::sleep(Duration::from_millis(80));
+        });
+
+        let db = Arc::clone(&fx.db);
+        let runtime = Arc::clone(&fx.runtime);
+        let deleter = std::thread::spawn(move || {
+            in_window.wait();
+            let leases = runtime.lifecycle.lock();
+            let conn = db.lock().unwrap();
+            jobs::delete(&conn, &leases, "j1").unwrap()
+        });
+
+        fx.worker().tick();
+        let outcome = deleter.join().unwrap();
+        clear_after_claim_hook("j1");
+
+        assert!(outcome.cancelling, "命令必须看到租约：置墓碑，而不是硬删");
+        let left: i64 = fx
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM translation_jobs WHERE id = 'j1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0, "worker 应在批次边界看到墓碑并自删");
+        assert_eq!(
+            fx.sink.statuses().last().map(String::as_str),
+            Some("deleted")
+        );
+    }
+
+    #[test]
+    fn two_workers_cannot_claim_the_same_job() {
+        let fx = Fixture::new();
+        let srv = server_with_delay(
+            vec![(200, ok_body(&["甲"])), (200, ok_body(&["乙"]))],
+            Duration::from_millis(120),
+        );
+        fx.seed_job("j1", &srv.url, &[&["a"], &["b"]]);
+
+        let claimed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&claimed);
+
+        let w1 = Arc::new(fx.worker());
+        let w2 = Arc::new(fx.worker());
+        let first = {
+            let w = Arc::clone(&w1);
+            std::thread::spawn(move || {
+                set_after_claim_hook("j1", move || {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    // 占住临界区，让第二个 worker 必定在第一个仍持锁时查队列
+                    std::thread::sleep(Duration::from_millis(200));
+                });
+                let result = w.tick();
+                clear_after_claim_hook("j1");
+                result
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !claimed.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let second = {
+            let w = Arc::clone(&w2);
+            std::thread::spawn(move || w.tick())
+        };
+        let r1 = first.join().unwrap();
+        let r2 = second.join().unwrap();
+
+        assert_eq!(srv.hits.load(AtomicOrdering::SeqCst), 2, "两批各发一次");
+        assert_eq!(r1, Tick::Worked);
+        assert_eq!(r2, Tick::Idle, "第二个 worker 不该抢到同一个任务");
+        assert_eq!(fx.job_status("j1"), "completed");
+    }
+
+    #[test]
+    fn lease_and_control_are_released_on_panic() {
+        let runtime = Arc::new(JobRuntime::new());
+        {
+            let mut leases = runtime.lifecycle.lock();
+            leases.insert("j1".into(), Instant::now());
+        }
+        runtime.install_control("j1", Arc::new(JobControl::new()));
+
+        let rt = Arc::clone(&runtime);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _hold = HoldGuard::new(rt, "j1");
+            panic!("模拟 worker 中途 panic");
+        }));
+        assert!(result.is_err());
+        assert!(
+            !runtime.lifecycle.holds("j1"),
+            "租约没释放，任务会永远显示收尾中"
+        );
+        assert!(runtime.control_of("j1").is_none());
+    }
+
+    /// 网络还在飞的时候用户点了暂停/取消。
+    /// 旧测试是在「批次完成事件里」改状态，那是批次边界之后的时序；
+    /// 这里把状态改在请求途中，验证 worker 响应回来后不会启动下一批。
+    fn status_change_during_request(fx: &Fixture, set_to: &'static str, expected: &str) {
+        let srv = server_with_delay(
+            vec![(200, ok_body(&["甲"])), (200, ok_body(&["乙"]))],
+            Duration::from_millis(150),
+        );
+        fx.seed_job("j1", &srv.url, &[&["a"], &["b"], &["c"]]);
+
+        let runtime = Arc::clone(&fx.runtime);
+        let conn = fx.other_conn();
+        let changer = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while runtime.control_of("j1").is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            conn.execute(
+                "UPDATE translation_jobs SET status = ?1 WHERE id = 'j1'",
+                params![set_to],
+            )
+            .unwrap();
+        });
+
+        fx.worker().tick();
+        changer.join().unwrap();
+
+        assert_eq!(srv.hits.load(AtomicOrdering::SeqCst), 1, "请求返回后就该停");
+        assert_eq!(fx.job_status("j1"), expected);
+        assert_eq!(fx.batch("j1", 0).0, "completed");
+        assert_eq!(fx.batch("j1", 1).0, "pending");
+        assert_eq!(fx.batch("j1", 2).0, "pending");
+    }
+
+    #[test]
+    fn pause_during_a_request_does_not_start_the_next_batch() {
+        let fx = Fixture::new();
+        status_change_during_request(&fx, "paused", "paused");
+    }
+
+    #[test]
+    fn cancel_during_a_request_does_not_start_the_next_batch() {
+        let fx = Fixture::new();
+        status_change_during_request(&fx, "cancelled", "cancelled");
+    }
+
+    /* ---------------- P1.2.5：重试与恢复 ---------------- */
+
+    #[test]
+    fn attempts_is_persisted_before_the_request_is_sent() {
+        let fx = Fixture::new();
+        let srv = server_with_delay(vec![(200, ok_body(&["甲"]))], Duration::from_millis(250));
+        fx.seed_job("j1", &srv.url, &[&["a"]]);
+
+        let worker = Arc::new(fx.worker());
+        let w = Arc::clone(&worker);
+        let handle = std::thread::spawn(move || w.tick());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while srv.hits.load(AtomicOrdering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            fx.batch("j1", 0).1,
+            1,
+            "请求还在飞时 attempts 就必须已经落库，否则崩溃后上限守不住"
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn manual_retry_reruns_a_batch_after_automatic_attempts_are_exhausted() {
+        let fx = Fixture::new();
+        let srv = server(vec![
+            (500, "{}".into()),
+            (500, "{}".into()),
+            (500, "{}".into()),
+            (200, ok_body(&["甲"])),
+        ]);
+        fx.seed_job("j1", &srv.url, &[&["a"]]);
+
+        let worker = fx.worker();
+        assert_eq!(worker.tick(), Tick::Worked);
+        assert_eq!(fx.job_status("j1"), "failed");
+        let (_, attempts, class, _) = fx.batch("j1", 0);
+        assert_eq!((attempts, class.as_deref()), (3, Some("retryable")));
+
+        // 用户点「重试」：attempts 清零、manual_retries +1（设计 5.4）
+        jobs::retry(&fx.conn(), "j1").unwrap();
+        assert_eq!(fx.worker().tick(), Tick::Worked);
+
+        assert_eq!(srv.hits.load(AtomicOrdering::SeqCst), 4);
+        assert_eq!(fx.job_status("j1"), "completed");
+        let (status, attempts, _, _) = fx.batch("j1", 0);
+        assert_eq!(status, "completed");
+        assert_eq!(attempts, 1, "重试后从新周期的第 1 次请求开始");
+        let manual: i64 = fx
+            .conn()
+            .query_row(
+                "SELECT manual_retries FROM translation_job_batches
+                  WHERE job_id = 'j1' AND seq = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(manual, 1, "历史次数不能被一次点击洗掉");
+    }
+
+    #[test]
+    fn recovery_does_not_reexecute_a_completed_batch() {
+        let fx = Fixture::new();
+        let srv = server(vec![(200, ok_body(&["乙"]))]);
+        fx.seed_job("j1", &srv.url, &[&["甲"], &["乙"]]);
+        {
+            let conn = fx.conn();
+            conn.execute(
+                "UPDATE translation_jobs SET status = 'running' WHERE id = 'j1'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE translation_job_batches
+                    SET status = 'completed', translated_text = '[\"甲译\"]'
+                  WHERE job_id = 'j1' AND seq = 0",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE translation_job_batches
+                    SET status = 'running', attempts = 1
+                  WHERE job_id = 'j1' AND seq = 1",
+                [],
+            )
+            .unwrap();
+        }
+        jobs::recover_after_restart(&fx.conn()).unwrap();
+        fx.worker().tick();
+
+        assert_eq!(srv.hits.load(AtomicOrdering::SeqCst), 1, "只重发在途那一批");
+        assert_eq!(fx.batch("j1", 0).3.as_deref(), Some(r#"["甲译"]"#));
+        assert_eq!(fx.job_status("j1"), "completed");
     }
 }

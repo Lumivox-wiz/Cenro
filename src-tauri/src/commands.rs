@@ -570,14 +570,27 @@ pub fn remove_book(
     let leases = state.jobs.lifecycle.lock();
     {
         let conn = lock_conn(&state)?;
-        let busy = crate::jobs::leased_jobs_of_book(&conn, &leases, &id)?;
-        if !busy.is_empty() {
-            // 置墓碑 = 请 worker 在批次边界收工。这里不删书、不动文件。
-            crate::jobs::mark_deleting(&conn, &busy)?;
-            // 旗子只用来提前打断退避/轮询；真正的判断在 worker 每批开头读库
-            for job in &busy {
-                if let Some(control) = state.jobs.control_of(job) {
-                    control.request_cancel();
+        /*
+         * 必须看「所有活跃任务」，不能只看持租约的：
+         * create 与删书并发时，如果 create 先赢，新任务还是 queued、没有租约。
+         * 只看租约就会漏掉它，DELETE books 的外键级联把刚建的任务一起卷走——
+         * 用户看到的是「提交了翻译，什么也没发生」。
+         *
+         * 没有租约的任务当场删掉（没有 worker 在写，不需要等事件）；
+         * 只有持租约的置墓碑、等 worker 在批次边界自删并发出 deleted。
+         */
+        let active = crate::jobs::active_jobs_of_book(&conn, &id)?;
+        if !active.is_empty() {
+            for job in &active {
+                if leases.contains_key(job) {
+                    crate::jobs::mark_deleting(&conn, std::slice::from_ref(job))?;
+                    if let Some(control) = state.jobs.control_of(job) {
+                        control.request_cancel();
+                    }
+                } else {
+                    // 没有 worker 在用，当场删；但仍返回 cancelling 让前端重试一次，
+                    // 避免「create 刚赢、闸门这次就把新任务连同书一起删掉」。
+                    conn.execute("DELETE FROM translation_jobs WHERE id = ?1", [job])?;
                 }
             }
             state.jobs.notify();
@@ -585,7 +598,7 @@ pub fn remove_book(
                 file_trashed: false,
                 pending: false,
                 removed_copy: false,
-                cancelling_jobs: busy,
+                cancelling_jobs: active,
             });
         }
     }
@@ -2476,50 +2489,9 @@ pub fn translate_texts(
         }
     }
 
-    /*
-     * 三段式：查缓存（持锁）→ 网络（**不持锁**）→ 写缓存（持锁）。
-     *
-     * `AppState.db` 是单连接 + `Mutex`，而网络最长等 90 秒。以前整个
-     * `translate_cached` 都在锁里，一次慢翻译会把书架、进度保存、标注一起拖住。
-     * 任务引擎那边早就按这个形状做了（每批只持锁几十毫秒），阅读器这条链路
-     * 现在对齐——这不是优化，是同一份数据的第二位使用者必须遵守的约束。
-     */
-    let lock = || state.db.lock().map_err(|_| AppError::Other("数据库忙".into()));
-
-    let (hits, misses) = {
-        let conn = lock()?;
-        // 缓存命中就不发请求：翻回上一页、重开一本书是最高频的场景
-        crate::translate::cache_lookup(&conn, &config, &texts)
-    };
-    if misses.is_empty() {
-        return Ok(crate::translate::combine(hits, &misses, &[], 0));
-    }
-
-    let batch: Vec<String> = misses.iter().map(|&i| texts[i].clone()).collect();
-    let res = crate::translate::translate(&config, &batch)?;
-
-    let pairs: Vec<(String, String)> = misses
-        .iter()
-        .enumerate()
-        .map(|(slot, &idx)| {
-            (
-                texts[idx].clone(),
-                res.texts.get(slot).cloned().unwrap_or_default(),
-            )
-        })
-        .collect();
-    {
-        let conn = lock()?;
-        // 缓存是加速层：写失败只该让下一轮重翻，不该让用户看到错误
-        let _ = crate::translate::cache_store(&conn, &config, &pairs);
-    }
-
-    Ok(crate::translate::combine(
-        hits,
-        &misses,
-        &res.texts,
-        res.batches,
-    ))
+    // 三段式在 translate.rs 里：查缓存（持锁）→ 网络（**不持锁**）→ 写缓存（持锁）。
+    // 放在那边是为了能被单测直接调用，不必为一条规则造 Tauri State 夹具。
+    crate::translate::translate_with_db(&state.db, &config, &texts)
 }
 
 /// 探测本机的翻译服务。只在用户点「自动检测」时调用——
@@ -2527,6 +2499,112 @@ pub fn translate_texts(
 #[tauri::command]
 pub fn probe_translation_services() -> crate::probe::ProbeReport {
     crate::probe::probe_all(cfg!(target_os = "android") || cfg!(target_os = "ios"))
+}
+
+/// 双语导出的结果。`path` 是写出的新文件，不自动导入书架——
+/// 「导出」不该偷偷改动用户的书库，想读就在书架里手动导入。
+#[derive(Debug, serde::Serialize)]
+pub struct BilingualExportReport {
+    pub path: String,
+    /// 改写了多少章
+    pub chapters: usize,
+    /// 插进去多少段译文
+    pub blocks: usize,
+    /// 原文对不上而跳过的段数
+    pub skipped: usize,
+    /// 汇总了多少个任务
+    pub job_count: usize,
+    pub warnings: Vec<String>,
+}
+
+/// 把这本书**所有任务**里已完成的批次汇成一本双语 EPUB。
+///
+/// 参数是 job_id 而不是 book_id：用户是从某条任务的卡片上点「导出」的，
+/// 但期望拿到的是整本书（已译章节全在里面），不是只有那一章。
+#[tauri::command]
+pub fn export_bilingual_epub(
+    state: State<'_, AppState>,
+    job_id: String,
+    dir: String,
+) -> Result<BilingualExportReport> {
+    let target = std::path::Path::new(&dir);
+    if !target.is_dir() {
+        return Err(AppError::Other("目标目录不存在".into()));
+    }
+
+    let conn = lock_conn(&state)?;
+    let book_id: String = conn
+        .query_row(
+            "SELECT book_id FROM translation_jobs WHERE id = ?1",
+            [&job_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| AppError::Other("这个任务已经不在了".into()))?;
+    let book = db::get_book(&conn, &book_id)?
+        .ok_or_else(|| AppError::Other("这本书已经不在书架里".into()))?;
+    if book.format != BookFormat::Epub {
+        return Err(AppError::Other(
+            "只有 EPUB 能导出双语版；TXT / PDF 的译文请在任务面板里读".into(),
+        ));
+    }
+
+    // 汇总该书所有任务，按 task_type 与创建顺序排：同一块被多个任务覆盖时先到先得
+    let job_ids = {
+        let mut stmt = conn.prepare(
+            "SELECT id FROM translation_jobs WHERE book_id = ?1 ORDER BY created_at, id",
+        )?;
+        stmt.query_map([&book_id], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    let mut batches = Vec::new();
+    for id in &job_ids {
+        for b in crate::jobs::job_text(&conn, id)? {
+            if b.status != "completed" {
+                continue;
+            }
+            batches.push(crate::epub_export::ChapterTranslation {
+                chapter_ref: b.chapter_ref.unwrap_or_default(),
+                block_index: b.block_index.unwrap_or(0).max(0) as usize,
+                source: b.source,
+                translated: b.translated,
+            });
+        }
+    }
+    if batches.is_empty() {
+        return Err(AppError::Other(
+            "这本书还没有译完的批次，先翻一章再导出".into(),
+        ));
+    }
+
+    let source = std::path::Path::new(&book.path);
+    let stem = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&book.title);
+    let mut dest = target.join(format!("{stem}（双语）.epub"));
+    // 不覆盖已有文件：与批量导出同一条规矩
+    for n in 1..1000 {
+        if !dest.exists() {
+            break;
+        }
+        dest = target.join(format!("{stem}（双语）({n}).epub"));
+    }
+    if dest.exists() {
+        return Err(AppError::Other("这个目录里同名文件太多，换个文件夹".into()));
+    }
+
+    let report = crate::epub_export::export_bilingual(source, &dest, &batches)?;
+    Ok(BilingualExportReport {
+        path: dest.to_string_lossy().into_owned(),
+        chapters: report.chapters,
+        blocks: report.blocks,
+        skipped: report.skipped,
+        job_count: job_ids.len(),
+        warnings: report.warnings,
+    })
 }
 
 /// Key 的存放状态。前端只拿到「配没配」和「存在哪种后端」，永远拿不到 Key 本身。

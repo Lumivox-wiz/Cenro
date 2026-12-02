@@ -247,7 +247,14 @@ pub fn endpoint_key(endpoint: &str) -> String {
 /// **不把旧的不完整身份猜成某个具体来源**，宁可让它失效。
 /// 旧行留着不删（清理是另一件事，见设置页的「清缓存」）。
 pub fn cache_provider(endpoint: &str, model: &str) -> String {
-    format!("{CACHE_NS}|{}|{}", endpoint_key(endpoint), model_key(model))
+    // 两段都可能带 `|`（模型名尤其常见），直接拼接会产生分隔符歧义：
+    // endpoint="a|b" + model="c" 与 endpoint="a" + model="b|c" 会算出同一个串。
+    // 转义只影响极少数异常输入，正常端点/模型的身份字符串不变。
+    format!(
+        "{CACHE_NS}|{}|{}",
+        endpoint_key(endpoint).replace('|', "%7C"),
+        model_key(model).replace('|', "%7C")
+    )
 }
 
 /// 缓存身份里的模型名。空值按 `local` 计——与 `post()` 发请求时的兜底同一个规则，
@@ -417,6 +424,46 @@ pub fn combine(
         texts: hits.into_iter().map(|t| t.unwrap_or_default()).collect(),
         batches,
     }
+}
+
+/// 阅读器那条链路的完整流程：**查缓存（持锁）→ 网络（放锁）→ 写缓存（持锁）**。
+///
+/// 放在这里而不是命令层，是因为「网络期间必须放锁」这条约束需要一条能被单测
+/// 直接调用的生产路径——只写在命令里的话，测试得先造一整套 Tauri `State` 夹具，
+/// 最后测的会是框架而不是规则。
+///
+/// 锁失败分两处处理：查缓存失败直接报错（没有缓存可读，继续翻没意义）；
+/// 写缓存失败只忽略（译文已经拿到了，缓存只是加速层，不能成为单点故障）。
+pub fn translate_with_db(
+    db: &std::sync::Mutex<rusqlite::Connection>,
+    cfg: &TranslateConfig,
+    texts: &[String],
+) -> Result<TranslateOutcome> {
+    let (hits, misses) = {
+        let conn = db.lock().map_err(|_| AppError::Other("数据库忙".into()))?;
+        cache_lookup(&conn, cfg, texts)
+    };
+    if misses.is_empty() {
+        return Ok(combine(hits, &misses, &[], 0));
+    }
+
+    let batch: Vec<String> = misses.iter().map(|&i| texts[i].clone()).collect();
+    let res = translate(cfg, &batch)?;
+
+    let pairs: Vec<(String, String)> = misses
+        .iter()
+        .enumerate()
+        .map(|(slot, &idx)| {
+            (
+                texts[idx].clone(),
+                res.texts.get(slot).cloned().unwrap_or_default(),
+            )
+        })
+        .collect();
+    if let Ok(conn) = db.lock() {
+        let _ = cache_store(&conn, cfg, &pairs);
+    }
+    Ok(combine(hits, &misses, &res.texts, res.batches))
 }
 
 /// 尽力写缓存，返回写进去的条数。
@@ -745,6 +792,11 @@ fn parse_lines(raw: &str, want: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::time::Instant;
 
     /// 测试里的缓存身份：与生产同一条函数，少写一个参数
     fn provider(cfg: &TranslateConfig) -> String {
@@ -993,6 +1045,112 @@ mod tests {
             translate_cached(&conn, &deepseek, &["你好".into()]).is_err(),
             "换模型后命中了旧模型的译文"
         );
+    }
+
+    /// 最小 OpenAI 兼容服务：只回一条 content 为 JSON 数组文本的响应。
+    fn fake_service(body: &'static str, delay: Duration) -> (String, std::sync::Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                counter.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                let payload = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(payload.as_bytes());
+            }
+        });
+        (format!("http://127.0.0.1:{port}/v1/chat/completions"), hits)
+    }
+
+    #[test]
+    fn read_and_write_use_the_same_identity() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init(&conn).unwrap();
+        let c = cfg("http://127.0.0.1:1/v1/chat/completions");
+
+        let written = cache_store(&conn, &c, &[("原文".into(), "译文".into())]);
+        assert_eq!(written, 1);
+        let (hits, misses) = cache_lookup(&conn, &c, &["原文".into()]);
+        assert_eq!(hits[0].as_deref(), Some("译文"));
+        assert!(misses.is_empty());
+
+        // 同一身份才命中：模型不同就落到 misses
+        let mut other = c.clone();
+        other.model = "another-model".into();
+        let (_, misses) = cache_lookup(&conn, &other, &["原文".into()]);
+        assert_eq!(misses, vec![0]);
+    }
+
+    #[test]
+    fn separator_inside_the_model_cannot_collide_with_a_path_separator() {
+        assert_ne!(
+            cache_provider("http://h/v1", "a|b"),
+            cache_provider("http://h/v1|a", "b")
+        );
+    }
+
+    #[test]
+    fn cache_write_failure_does_not_lose_the_translation() {
+        let (url, _) = fake_service(
+            r#"{"choices":[{"message":{"content":"[\"你好\"]"}}]}"#,
+            Duration::ZERO,
+        );
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init(&conn).unwrap();
+        // 缓存表不存在：cache_store 必然失败，但这不该影响已经拿到的译文
+        conn.execute_batch("DROP TABLE translation_cache").unwrap();
+
+        let db = Mutex::new(conn);
+        let out = translate_with_db(&db, &cfg(&url), &["hello".into()]).unwrap();
+        assert_eq!(out.texts, vec!["你好"]);
+        assert_eq!(out.batches, 1);
+    }
+
+    #[test]
+    fn network_request_does_not_hold_the_database_mutex() {
+        let (url, hits) = fake_service(
+            r#"{"choices":[{"message":{"content":"[\"你好\"]"}}]}"#,
+            Duration::from_millis(300),
+        );
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init(&conn).unwrap();
+        let db = std::sync::Arc::new(Mutex::new(conn));
+
+        let worker_db = std::sync::Arc::clone(&db);
+        let cfg = cfg(&url);
+        let thread = std::thread::spawn(move || {
+            translate_with_db(&worker_db, &cfg, &["hello".into()]).unwrap()
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while hits.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "请求没发出去");
+
+        // 请求还在飞：另一条线程必须能立刻拿到同一把 Mutex
+        let start = Instant::now();
+        let _guard = db.lock().unwrap();
+        let waited = start.elapsed();
+        drop(_guard);
+        assert!(
+            waited < Duration::from_millis(100),
+            "网络期间数据库锁没放开，等了 {waited:?}"
+        );
+
+        assert_eq!(thread.join().unwrap().texts, vec!["你好"]);
     }
 
     #[test]

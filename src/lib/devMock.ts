@@ -387,6 +387,15 @@ export function installDevMock(): void {
     act_on_translation_job: (a) => jobs.find((j) => j.id === a.id) ?? jobs[0],
     delete_translation_job: () => ({ deleted: true, cancelling: false }),
     create_translation_job: () => ({ job: jobs[0], created: false, cancelling: false }),
+    /* 双语导出：只用于开发期核对入口与结果提示，不真的写文件 */
+    export_bilingual_epub: () => ({
+      path: "C:////Users////15770////Downloads////我的书（双语）.epub",
+      chapters: 3,
+      blocks: 27,
+      skipped: 2,
+      job_count: 3,
+      warnings: [],
+    }),
 
     open_text_book: () => textBook(),
     read_text_range: (a) => textRange(a.start as number, a.end as number),
