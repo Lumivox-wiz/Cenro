@@ -74,6 +74,22 @@ docs/PROMO_KIT.md
 docs/CHANGELOG-0.x.md
 docs/archive/
 
+# 2026-11-30 起的 Design System 2.0 审计与 2026-12-02 的优化方案：同样只在本地
+docs/PROJECT_BASELINE.md
+docs/UI_AUDIT_REPORT.md
+docs/COMPONENT_INVENTORY.md
+docs/PAGE_INVENTORY.md
+docs/DESIGN_SYSTEM_ROADMAP.md
+docs/design-system/
+docs/OPTIMIZATION_PLAN.md
+
+# 翻译子系统的调研、评审、验证与任务引擎设计（2026-12-02 从公开历史中撤下，本地保留）
+docs/TRANSLATION_RESEARCH.md
+docs/TRANSLATION_MARKET_RESEARCH.md
+docs/TRANSLATION_PLAN_REVIEW.md
+docs/TRANSLATION_VERIFY.md
+docs/TRANSLATION_TASK_ENGINE_DESIGN.md
+
 # 宣传素材（朋友圈卡片、海报、二维码、出图脚本）：只在本地用，不进仓库
 docs/promo/
 

@@ -8,7 +8,7 @@
  * 实测在 WebView2 里 `ja→zh` / `en→zh` **全部 `unavailable`**（同一语言对在 Edge
  * 浏览器里是 `downloadable`）——WebView2 不装 Chromium 那套语言包组件。
  * 探针只能证明「接口存在」，不能证明「能力可用」，所以只保留探测与如实告知，
- * 不把它当 Provider。详见 `docs/TRANSLATION_VERIFY.md`。
+ * 不把它当 Provider。
  *
  * 提示词两维：`kind`（场景：气泡 / 正文 / 文档）由调用方按格式决定，
  * `mode`（风格：直译 / 通顺 / 文学）由用户在设置里选。
