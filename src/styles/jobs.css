@@ -158,7 +158,7 @@
 .job-chip {
   flex-shrink: 0;
   padding: 2px var(--sp-2);
-  border-radius: 999px;
+  border-radius: var(--r-full);
   font-size: var(--fs-11);
   line-height: 1.5;
   white-space: nowrap;
@@ -190,7 +190,7 @@
 
 .job-meter {
   height: 4px;
-  border-radius: 999px;
+  border-radius: var(--r-full);
   background: var(--c-bg-active);
   overflow: hidden;
 }
@@ -264,7 +264,7 @@
 }
 
 .job-spin {
-  animation: job-spin 0.9s linear infinite;
+  animation: job-spin var(--dur-spin) linear infinite;
   color: var(--c-text-tertiary);
 }
 

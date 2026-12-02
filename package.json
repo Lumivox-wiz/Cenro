@@ -11,7 +11,9 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "prebuild": "node scripts/copy-pdfjs-assets.mjs",
+    "prebuild": "node scripts/check-css.mjs && node scripts/copy-pdfjs-assets.mjs",
+    "check:css": "node scripts/check-css.mjs",
+    "check:contrast": "node scripts/check-contrast.mjs",
     "smoke": "node scripts/smoke.mjs"
   },
   "dependencies": {

@@ -23,8 +23,16 @@
   --c-text-inverse: #ffffff;
   --c-text-on-accent: #ffffff;
   --c-border-subtle: #e3e5e8;
-  /* v1.3：改 #888E97，对 #FFFFFF 3.30:1、对 #F7F7F5 3.08:1，两种承载背景均达标 */
-  --c-border-strong: #888e97;
+  /*
+   * v2.0：由 #888E97 改为 #848A93。
+   *
+   * 原因：v1.14 起「未读完但非当前」的书卡进度条用这个色（一屏只剩一条强调色），
+   * 而书架的底不是白纸而是 #F3F4F6——#888E97 在其上正好 3.00:1，
+   * 浮点算下来 2.997，卡在门槛线上。进度条属于「非文字 UI 元素」，要求 ≥3:1。
+   * 现在：对 #F3F4F6 3.16、对 #FFFFFF 3.48、对 #F7F7F5 3.24，三处都有余量。
+   * 视觉上深了 2/255，肉眼不可辨；`scripts/check-contrast.mjs` 会持续盯着这条。
+   */
+  --c-border-strong: #848a93;
   --c-border-focus: #2f6feb;
   --c-accent: #2f6feb;
   /* 亮色下 #2F6FEB 直写文字仅 4.26:1，文字型强调色统一用更深一档 */
@@ -34,10 +42,16 @@
   --c-danger: #cf222e;
   --c-warning: #9a6700;
   --c-success: #1a7f37;
+  /* 高亮标注：亮底上要用深琥珀，浅黄在米白纸面上读不出来（对 --c-bg-reader 6.1:1） */
+  --c-highlight-text: #8a6100;
+  --c-highlight-bg: rgba(255, 205, 74, 0.24);
   --c-overlay: rgba(0, 0, 0, 0.4);
 
   /* 亮色下的阅读正文色，否则会继承暗色值导致浅底浅字 */
   --c-reader-text: #2b2b2b;
+
+  /* 分段控件凹槽：白纸上的高光用白色、压边用黑，与暗色那一组正好反向 */
+  --seg-inset: inset 0 1px 2px rgba(0, 0, 0, 0.07), inset 0 -1px 0 rgba(255, 255, 255, 0.5);
 
   --shadow-popover: 0 8px 24px rgba(0, 0, 0, 0.12);
   --shadow-dialog: 0 16px 48px rgba(0, 0, 0, 0.18);

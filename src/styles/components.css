@@ -457,13 +457,13 @@
   height: var(--sp-8);
   display: inline-flex;
   align-items: center;
-  padding: 2px;
-  gap: 3px;
+  padding: var(--sp-hairline);
+  gap: var(--sp-hairline);
   background: var(--c-bg-app);
   border: 1px solid var(--c-border-subtle);
   border-radius: var(--r-btn);
-  /* 凹槽：一深一浅两道内阴影，让选中块看起来是嵌在底座上的 */
-  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.07), inset 0 -1px 0 rgba(255, 255, 255, 0.5);
+  /* 凹槽：一深一浅两道内阴影，让选中块看起来是嵌在底座上的（两组值随主题，见 tokens.css） */
+  box-shadow: var(--seg-inset);
 }
 
 .segmented-item {
@@ -592,7 +592,7 @@
   transform: translateY(-50%);
   width: 3px;
   height: 18px;
-  border-radius: 0 2px 2px 0;
+  border-radius: 0 var(--r-hairline) var(--r-hairline) 0;
   background: var(--c-accent);
 }
 
@@ -605,7 +605,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   /* 折叠时淡出、展开时淡入（配合下面的 [data-sidebar-anim]） */
-  transition: opacity 110ms var(--ease-out);
+  transition: opacity var(--dur-fast) var(--ease-out);
 }
 
 .sidebar-count {
@@ -613,7 +613,7 @@
   color: var(--c-text-tertiary);
   font-variant-numeric: tabular-nums;
   opacity: 0.85;
-  transition: opacity 110ms var(--ease-out);
+  transition: opacity var(--dur-fast) var(--ease-out);
 }
 
 .sidebar-item[aria-current="true"] .sidebar-count {
@@ -982,7 +982,7 @@
   align-items: center;
   justify-content: center;
   border-radius: var(--r-sm);
-  color: #fff;
+  color: var(--c-on-cover);
   background: rgba(12, 16, 22, 0.55);
   backdrop-filter: blur(6px);
   opacity: 0;
@@ -1051,7 +1051,7 @@
   }
 
   .card-target:active .press-ring {
-    animation: press-ring 450ms linear forwards;
+    animation: press-ring var(--dur-sweep) linear forwards;
   }
 }
 
@@ -1099,7 +1099,7 @@
       rgba(255, 255, 255, 0.14),
       transparent 62%
     ),
-    linear-gradient(158deg, var(--cover-h1, #2b3648) 0%, var(--cover-h2, #121821) 100%);
+    linear-gradient(158deg, var(--cover-h1, var(--cover-ink-1)) 0%, var(--cover-h2, var(--cover-ink-2)) 100%);
 }
 
 /* 书脊：左缘压暗一道再提亮一线，正面看像装订口 */
@@ -1119,7 +1119,7 @@
   position: absolute;
   inset: 7px;
   border: 1px solid rgba(255, 255, 255, 0.14);
-  border-radius: 2px;
+  border-radius: var(--r-hairline);
   pointer-events: none;
 }
 
@@ -1133,8 +1133,8 @@
   background: linear-gradient(
     135deg,
     transparent 46%,
-    var(--cover-accent, #c86b6b) 46%,
-    var(--cover-accent, #c86b6b) 52%,
+    var(--cover-accent, var(--cover-ink-accent)) 46%,
+    var(--cover-accent, var(--cover-ink-accent)) 52%,
     transparent 52%
   );
   opacity: 0.55;
@@ -1150,13 +1150,13 @@
     rgba(255, 255, 255, 0.3) 0 9px,
     transparent 9px 14px
   );
-  border-radius: 2px;
+  border-radius: var(--r-hairline);
   opacity: 0.55;
 }
 
 /* PDF：真实的纸面色 + 深色字，和深色书形成明显反差 */
 .title-cover[data-family="pdf"] {
-  background: linear-gradient(180deg, #fcfbf7 0%, #e9e4d6 100%);
+  background: linear-gradient(180deg, var(--cover-paper-1) 0%, var(--cover-paper-2) 100%);
 }
 
 .title-cover[data-family="pdf"]::before {
@@ -1172,7 +1172,7 @@
 }
 
 .title-cover[data-family="pdf"] .title-cover-title {
-  color: #23262b;
+  color: var(--cover-paper-ink);
 }
 
 .title-cover[data-family="pdf"] .title-cover-author {
@@ -1184,7 +1184,7 @@
 }
 
 .title-cover[data-family="pdf"] .title-cover-rule {
-  background: #cf5b4a;
+  background: var(--cover-paper-rule);
 }
 
 /* 纸纹：极细斜线，让大面积纯色不像一块塑料板；PDF 换成横向更细的纹路 */
@@ -1229,7 +1229,7 @@
 .title-cover-doclines > span {
   display: block;
   height: 2px;
-  border-radius: 1px;
+  border-radius: var(--r-hairline);
   background: rgba(35, 38, 43, 0.13);
 }
 
@@ -1254,7 +1254,7 @@
 .title-cover-rule {
   width: 22px;
   height: 2px;
-  border-radius: 1px;
+  border-radius: var(--r-hairline);
   margin-bottom: 2px;
   background: var(--cover-accent, rgba(255, 255, 255, 0.5));
   opacity: 0.85;
@@ -1305,7 +1305,7 @@
   writing-mode: vertical-rl;
   text-orientation: upright;
   font-family: var(--font-reader);
-  font-size: 12px;
+  font-size: var(--fs-12);
   font-weight: 600;
   line-height: 1.3;
   letter-spacing: 0.08em;
@@ -1372,7 +1372,7 @@
   border-radius: var(--r-sm);
   background: rgba(255, 255, 255, 0.14);
   border: 1px solid rgba(255, 255, 255, 0.42);
-  color: #fff;
+  color: var(--c-on-cover);
   font-size: var(--fs-12);
   font-weight: 500;
 }
@@ -1398,7 +1398,7 @@
 .card-progress-track {
   flex: 1;
   height: 3px;
-  border-radius: 2px;
+  border-radius: var(--r-hairline);
   background: var(--c-bg-active);
   overflow: hidden;
 }
@@ -1645,7 +1645,7 @@
 .skeleton {
   background: var(--c-bg-hover);
   border-radius: var(--r-sm);
-  animation: skeleton-pulse 1200ms ease-in-out infinite;
+  animation: skeleton-pulse var(--dur-loop) ease-in-out infinite;
 }
 
 @keyframes skeleton-pulse {
@@ -2014,7 +2014,7 @@ kbd {
   height: 100%;
   width: 40%;
   background: var(--c-accent);
-  animation: import-slide 1200ms var(--ease-in-out) infinite;
+  animation: import-slide var(--dur-loop) var(--ease-in-out) infinite;
 }
 
 @keyframes import-slide {
@@ -2416,12 +2416,12 @@ body,
 /* ---------------- 抽屉退场 ---------------- */
 
 .drawer[data-closing="true"] {
-  animation: drawer-out 180ms var(--ease-out) forwards;
+  animation: drawer-out var(--dur-base) var(--ease-out) forwards;
   pointer-events: none;
 }
 
 .overlay[data-closing="true"] {
-  animation: overlay-out 180ms var(--ease-out) forwards;
+  animation: overlay-out var(--dur-base) var(--ease-out) forwards;
   pointer-events: none;
 }
 
@@ -2658,7 +2658,7 @@ body,
  */
 .book-card.is-pending .card-cover,
 .shelf-row.is-pending .shelf-row-cover {
-  animation: skeleton-pulse 1200ms ease-in-out infinite;
+  animation: skeleton-pulse var(--dur-loop) ease-in-out infinite;
 }
 
 /* 失败后停止脉冲，换成错误描边，状态靠形状+颜色双通道表达 */
@@ -2716,11 +2716,11 @@ body,
 
 /* 进分类从右进、返回从左进，方向与用户的动作一致 */
 .settings-page[data-dir="fwd"] {
-  animation: settings-page-fwd 180ms var(--ease-out);
+  animation: settings-page-fwd var(--dur-base) var(--ease-out);
 }
 
 .settings-page[data-dir="back"] {
-  animation: settings-page-back 180ms var(--ease-out);
+  animation: settings-page-back var(--dur-base) var(--ease-out);
 }
 
 @keyframes settings-page-fwd {
@@ -2938,7 +2938,7 @@ body,
   width: 64px;
   height: 64px;
   border-radius: var(--r-lg);
-  color: #fff;
+  color: var(--c-on-cover);
   background: linear-gradient(150deg, var(--c-accent), var(--c-accent-text));
   box-shadow: 0 8px 20px rgba(0, 0, 0, 0.18);
   margin-bottom: 4px;
@@ -3132,15 +3132,15 @@ body,
  * 全部动画都受 prefers-reduced-motion 约束。
  */
 .settings-page[data-dir="fwd"] {
-  animation: settings-page-fwd 220ms var(--ease-out);
+  animation: settings-page-fwd var(--dur-base) var(--ease-out);
 }
 
 .settings-page[data-dir="back"] {
-  animation: settings-page-back 220ms var(--ease-out);
+  animation: settings-page-back var(--dur-base) var(--ease-out);
 }
 
 .settings-page > * {
-  animation: settings-rise 280ms var(--ease-out) both;
+  animation: settings-rise var(--dur-slow) var(--ease-out) both;
 }
 
 /* 错峰：每个块比上一块晚 40ms，最多 6 块，之后的不再加延迟 */
@@ -3159,7 +3159,7 @@ body,
 
 /* 分类菜单的行也参与错峰 */
 .settings-menu .settings-item {
-  animation: settings-rise 260ms var(--ease-out) both;
+  animation: settings-rise var(--dur-slow) var(--ease-out) both;
 }
 
 .settings-menu .settings-item:nth-child(2) { animation-delay: 30ms; }
@@ -3178,7 +3178,7 @@ body,
 }
 
 .settings-page .slider::-webkit-slider-thumb {
-  transition: transform 140ms var(--ease-out);
+  transition: transform var(--dur-enter) var(--ease-out);
 }
 
 .settings-page .slider:hover::-webkit-slider-thumb,
@@ -3286,7 +3286,7 @@ body,
   left: 8px;
   right: 8px;
   height: 7px;
-  border-radius: 2px;
+  border-radius: var(--r-hairline);
   top: 10px;
   opacity: 0.22;
 }
@@ -3304,7 +3304,7 @@ body,
   align-items: center;
   justify-content: center;
   font-family: var(--font-reader);
-  font-size: 13px;
+  font-size: var(--fs-13);
   letter-spacing: 0.04em;
 }
 
@@ -3917,7 +3917,7 @@ body,
   border-radius: var(--r-full);
   border: 1.5px solid var(--c-border-strong);
   background: none;
-  transition: background var(--dur-fast, 120ms) ease, border-color var(--dur-fast, 120ms) ease;
+  transition: background var(--dur-fast) ease, border-color var(--dur-fast) ease;
 }
 
 .pin-dot[data-filled="true"] {
@@ -3929,7 +3929,7 @@ body,
 .pin-error {
   min-height: 18px;
   font-size: var(--fs-12);
-  color: var(--c-danger, #e5484d);
+  color: var(--c-danger);
   text-align: center;
 }
 
@@ -4363,7 +4363,7 @@ body,
    */
   outline: 1px solid var(--c-border-subtle);
   outline-offset: 1px;
-  border-radius: 3px;
+  border-radius: var(--r-xs);
 }
 
 /*
@@ -4424,7 +4424,7 @@ body,
   flex: 0 0 auto;
   width: 22px;
   height: 22px;
-  border-radius: 6px;
+  border-radius: var(--r-sm);
   /* 浅色块在白底上本来没有边界，靠这条内描边兜住（与封面同一手法） */
   box-shadow: inset 0 0 0 1px var(--c-cover-ring);
 }
@@ -4444,7 +4444,7 @@ body,
 }
 
 .spin {
-  animation: spin 900ms linear infinite;
+  animation: spin var(--dur-spin) linear infinite;
 }
 
 @keyframes spin {
@@ -4559,7 +4559,7 @@ body,
 }
 
 .stat-value {
-  font-size: var(--fs-18);
+  font-size: var(--fs-20);
   font-weight: 600;
   color: var(--c-text-primary);
   font-variant-numeric: tabular-nums;
@@ -4591,7 +4591,7 @@ body,
 
 .stat-bar-track {
   height: 6px;
-  border-radius: 3px;
+  border-radius: var(--r-xs);
   background: var(--c-bg-hover);
   overflow: hidden;
 }
@@ -4599,7 +4599,7 @@ body,
 .stat-bar-fill {
   display: block;
   height: 100%;
-  border-radius: 3px;
+  border-radius: var(--r-xs);
   background: var(--c-accent);
   transition: width var(--dur-base) var(--ease-out);
 }
@@ -4632,7 +4632,7 @@ body,
   border-radius: 50%;
   border: 1.5px solid rgba(255, 255, 255, 0.9);
   background: rgba(0, 0, 0, 0.35);
-  color: #fff;
+  color: var(--c-on-cover);
   pointer-events: none;
   z-index: 2;
 }
@@ -4657,16 +4657,16 @@ body,
   left: 50%;
   bottom: calc(var(--sp-4) + var(--safe-bottom));
   transform: translateX(-50%);
-  z-index: var(--z-toast, 60);
+  z-index: var(--z-toast);
   display: flex;
   align-items: center;
   gap: var(--sp-2);
   max-width: calc(100vw - 2 * var(--sp-4));
   padding: var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-3);
-  border-radius: 999px;
+  border-radius: var(--r-full);
   border: 1px solid var(--c-border-subtle);
   background: var(--c-bg-elevated);
-  box-shadow: var(--shadow-card);
+  box-shadow: var(--shadow-popover);
 }
 
 .selection-count {
@@ -4844,11 +4844,11 @@ body,
   gap: 4px;
   height: 26px;
   padding: 0 9px;
-  border-radius: var(--r-full, 999px);
+  border-radius: var(--r-full);
   border: 1px solid var(--c-border-subtle);
   background: var(--c-bg-hover);
   color: var(--c-text-primary);
-  font-size: var(--fs-12, 12px);
+  font-size: var(--fs-12);
   line-height: 1;
   white-space: nowrap;
 }
@@ -4897,7 +4897,7 @@ body,
   gap: var(--sp-2);
   margin-bottom: var(--sp-3);
   color: var(--c-text-secondary);
-  font-size: var(--fs-12, 12px);
+  font-size: var(--fs-12);
 }
 
 .tag-filter-label {
@@ -4909,7 +4909,7 @@ body,
   background: none;
   padding: 0;
   color: var(--c-accent-text);
-  font-size: var(--fs-12, 12px);
+  font-size: var(--fs-12);
   cursor: pointer;
 }
 
@@ -4932,11 +4932,11 @@ body,
   gap: 4px;
   height: 26px;
   padding: 0 9px;
-  border-radius: var(--r-full, 999px);
+  border-radius: var(--r-full);
   border: 1px solid var(--c-border-subtle);
   background: var(--c-bg-hover);
   color: var(--c-text-primary);
-  font-size: var(--fs-12, 12px);
+  font-size: var(--fs-12);
   line-height: 1;
   white-space: nowrap;
 }
@@ -4985,7 +4985,7 @@ body,
   gap: var(--sp-2);
   margin-bottom: var(--sp-3);
   color: var(--c-text-secondary);
-  font-size: var(--fs-12, 12px);
+  font-size: var(--fs-12);
 }
 
 .tag-filter-label {
@@ -4997,7 +4997,7 @@ body,
   background: none;
   padding: 0;
   color: var(--c-accent-text);
-  font-size: var(--fs-12, 12px);
+  font-size: var(--fs-12);
   cursor: pointer;
 }
 

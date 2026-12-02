@@ -13,6 +13,12 @@ import "./styles/global.css";
 import "./styles/components.css";
 import "./styles/reader.css";
 import "./styles/jobs.css";
+/*
+ * OCR 样式必须在这里引入，不能挂在 lib/ocr.ts 上（v2.0 修）。
+ * 模块求值早于 main.tsx 自己的 CSS 导入，产物里那段会排到 :root 之前（实测第 0 字节），
+ * 级联顺序就由「谁先 import 谁」决定了。今天没炸只是因为 .ocr- 前缀零交集。
+ */
+import "./styles/ocr.css";
 
 // 浏览器里 `npm run dev` 时补一个假后端，方便截图与视觉自查。
 // 生产构建中 import.meta.env.DEV 为 false，整段被消除；真 Tauri 里内部已跳过。

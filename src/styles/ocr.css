@@ -98,7 +98,7 @@
  */
 .comic-ocr-box[data-translated="true"] {
   writing-mode: horizontal-tb;
-  font-size: 11px;
+  font-size: var(--fs-11);
   line-height: 1.15;
   letter-spacing: -0.2px;
 }
@@ -115,11 +115,11 @@
   align-items: center;
   justify-content: center;
   padding: 2px 4px;
-  border-radius: 3px;
+  border-radius: var(--r-xs);
   border: 1px solid color-mix(in srgb, var(--c-accent) 55%, transparent);
   background: color-mix(in srgb, var(--c-bg-elevated) 82%, transparent);
   color: var(--c-text-primary);
-  font-size: 12px;
+  font-size: var(--fs-12);
   line-height: 1.2;
   text-align: center;
   overflow: hidden;
@@ -176,7 +176,7 @@
 
 .translate-howto code {
   padding: 1px 4px;
-  border-radius: 3px;
+  border-radius: var(--r-xs);
   background: color-mix(in srgb, var(--c-text-tertiary) 12%, transparent);
   font-size: 0.95em;
   word-break: break-all;

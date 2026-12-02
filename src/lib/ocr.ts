@@ -7,7 +7,6 @@
  * 之所以逐页来回而不是整本一次：单页失败不拖垮整本，进度能按页涨，
  * 用户中途退出时已完成的部分还在库里，下次接着建。
  */
-import "../styles/ocr.css";
 import { invoke } from "@tauri-apps/api/core";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import { extractFlatText } from "./pdfText";

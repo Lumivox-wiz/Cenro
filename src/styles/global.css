@@ -112,7 +112,7 @@ img {
   z-index: 9999;
   pointer-events: none;
   opacity: 1;
-  transition: opacity 220ms var(--ease-out);
+  transition: opacity var(--dur-exit) var(--ease-out);
 }
 
 .theme-wash[data-out="true"] {

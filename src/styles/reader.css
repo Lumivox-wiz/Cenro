@@ -38,7 +38,7 @@
    */
   width: max(
     260px,
-    min(calc(var(--reader-page-width, 680px) - 2 * var(--reader-margin, 0px)), 100%)
+    min(calc(var(--reader-page-width) - 2 * var(--reader-margin)), 100%)
   );
   height: 100%;
   flex: 0 0 auto;
@@ -81,7 +81,7 @@
   flex: 0 0 auto;
   column-fill: auto;
   /* 单页翻页：由快到慢（快起、末端收住） */
-  transition: transform var(--reader-flip-dur, var(--dur-page)) var(--ease-flip);
+  transition: transform var(--reader-flip-dur) var(--ease-flip);
   will-change: transform;
 }
 
@@ -104,7 +104,7 @@
   animation: chapter-in var(--dur-slow) var(--ease-flip);
 }
 .reader-scroll-inner {
-  max-width: calc(var(--reader-page-width) - 2 * var(--reader-margin, 0px));
+  max-width: calc(var(--reader-page-width) - 2 * var(--reader-margin));
   margin: 0 auto;
   padding-bottom: var(--sp-16);
 }
@@ -203,7 +203,7 @@
   position: absolute;
   left: 0;
   right: 0;
-  bottom: var(--safe-bottom, 0px);
+  bottom: var(--safe-bottom);
   height: 2px;
   z-index: calc(var(--z-reader-overlay) + 1);
   pointer-events: none;
@@ -517,7 +517,7 @@
 /* 规范 6.5：PDF 页面本身不加阴影，用间距区分页面 */
 .pdf-canvas {
   display: block;
-  background: #ffffff;
+  background: var(--c-page-paper);
 }
 
 .pdf-rendering {
@@ -584,7 +584,7 @@
   aspect-ratio: 2 / 3;
   border-radius: var(--r-sm);
   background: var(--c-bg-hover);
-  animation: skeleton-pulse 1200ms ease-in-out infinite;
+  animation: skeleton-pulse var(--dur-loop) ease-in-out infinite;
 }
 
 /* ---------------- 快捷键提示浮层 ---------------- */
@@ -678,7 +678,7 @@
 
 .epub-content p {
   /* 段间距由「阅读设置 → 段间距」控制；0 时首行缩进仍保留，段落不至于糊成一片 */
-  margin: 0 0 var(--reader-para-gap, 0.9em);
+  margin: 0 0 var(--reader-para-gap);
 }
 
 .epub-content img {
@@ -926,7 +926,7 @@
 
 .pdf-page {
   flex: 0 0 auto;
-  background: #ffffff;
+  background: var(--c-page-paper);
   /* 文本层与划线层都按这个盒子做绝对定位 */
   position: relative;
 }
@@ -993,7 +993,7 @@
 
 .pdf-hl {
   position: absolute;
-  border-radius: 2px;
+  border-radius: var(--r-hairline);
 }
 
 /* 与文字书的 mark.hl 同一套配色：下半条荧光带，不是整块铺满 */
@@ -1015,7 +1015,7 @@
   height: 100%;
   min-height: 240px;
   background: var(--c-bg-hover);
-  animation: skeleton-pulse 1200ms ease-in-out infinite;
+  animation: skeleton-pulse var(--dur-loop) ease-in-out infinite;
 }
 
 /* 连续滚动：页面间距 --sp-6，靠间距区分页面而非分割线（规范 6.5） */
@@ -1205,11 +1205,11 @@
   position: fixed;
   inset: 0;
   z-index: var(--z-reader);
-  animation: reader-enter 180ms var(--ease-flip);
+  animation: reader-enter var(--dur-base) var(--ease-flip);
 }
 
 .reader-transition[data-closing="true"] {
-  animation: reader-leave 220ms var(--ease-out) forwards;
+  animation: reader-leave var(--dur-exit) var(--ease-out) forwards;
   /* 滑出过程中不再接收点击，避免误触到已移走的按钮 */
   pointer-events: none;
 }
@@ -1246,7 +1246,7 @@
 /* 页窗口宽度交给 CSS：min(偏好版心, 容器宽) 必然等于屏幕可用宽度，
    JS 只读回这个结果，不再自己推算（推算法会拿到 WebView 旧布局尺寸） */
 .reader-page-window {
-  width: min(var(--reader-page-width, 680px), 100%);
+  width: min(var(--reader-page-width), 100%);
 }
 
 /* 移动端轻点文字会闪一下系统高亮，并可能留下选区 */
@@ -1340,8 +1340,8 @@
   /* flex/grid 子项的 min-width:auto 会让长内容把盒子撑破，这里显式归零 */
   min-width: 0;
   margin: auto;
-  background: #ffffff;
-  border-radius: 2px;
+  background: var(--c-page-paper);
+  border-radius: var(--r-hairline);
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.16);
   transition: opacity var(--dur-fast) var(--ease-out);
 }
@@ -1630,7 +1630,7 @@
 .search-hit-text mark {
   background: var(--c-bg-selected);
   color: var(--c-accent-text);
-  border-radius: 2px;
+  border-radius: var(--r-hairline);
   padding: 0 1px;
 }
 
@@ -1663,7 +1663,7 @@
 mark.hl {
   color: inherit;
   background: linear-gradient(transparent 58%, rgba(255, 205, 74, 0.62) 58%);
-  border-radius: 2px;
+  border-radius: var(--r-hairline);
   /* 换行处不要出现断裂的色块接缝 */
   box-decoration-break: clone;
   -webkit-box-decoration-break: clone;
@@ -1691,12 +1691,12 @@ mark.hl::selection {
   align-items: center;
   gap: 2px;
   padding: 4px;
-  border-radius: var(--r-md, 12px);
+  border-radius: var(--r-btn);
   border: 1px solid var(--c-border-subtle);
   background: var(--c-bg-elevated);
   color: var(--c-text-primary);
   box-shadow: var(--shadow-popover);
-  animation: sel-bar-in 140ms var(--ease-out);
+  animation: sel-bar-in var(--dur-enter) var(--ease-out);
 }
 
 @keyframes sel-bar-in {
@@ -1713,10 +1713,10 @@ mark.hl::selection {
   height: 30px;
   padding: 0 10px;
   border: none;
-  border-radius: 9px;
+  border-radius: var(--r-btn);
   background: none;
   color: var(--c-text-primary);
-  font-size: var(--fs-12, 12px);
+  font-size: var(--fs-12);
   cursor: pointer;
   white-space: nowrap;
 }
@@ -1748,7 +1748,7 @@ mark.hl::selection {
   height: 24px;
   margin-left: 2px;
   border: none;
-  border-radius: 7px;
+  border-radius: var(--r-sm);
   background: none;
   color: var(--c-text-tertiary);
   cursor: pointer;
@@ -1773,11 +1773,11 @@ mark.hl::selection {
   min-height: 62px;
   padding: 6px 8px;
   border: 1px solid var(--c-border-subtle);
-  border-radius: 8px;
+  border-radius: var(--r-btn);
   background: var(--c-bg-app);
   color: var(--c-text-primary);
   font-family: inherit;
-  font-size: var(--fs-13, 13px);
+  font-size: var(--fs-13);
   line-height: 1.5;
   resize: none;
 }
@@ -1796,7 +1796,7 @@ mark.hl::selection {
 .sel-hint {
   flex: 1;
   min-width: 0;
-  font-size: 11px;
+  font-size: var(--fs-11);
   color: var(--c-text-tertiary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1808,19 +1808,19 @@ mark.hl::selection {
 .reader-toast {
   position: fixed;
   left: 50%;
-  bottom: calc(var(--safe-bottom, 0px) + 88px);
+  bottom: calc(var(--safe-bottom) + 88px);
   transform: translateX(-50%);
   z-index: var(--z-toast);
   max-width: calc(100vw - 32px);
   margin: 0;
   padding: 8px 14px;
-  border-radius: 999px;
+  border-radius: var(--r-full);
   background: var(--c-bg-elevated);
   border: 1px solid var(--c-border-subtle);
   color: var(--c-text-primary);
-  font-size: var(--fs-12, 12px);
+  font-size: var(--fs-12);
   box-shadow: var(--shadow-popover);
-  animation: sel-bar-in 140ms var(--ease-out);
+  animation: sel-bar-in var(--dur-enter) var(--ease-out);
 }
 
 /* ---------- 标注列表 ---------- */
@@ -1865,8 +1865,8 @@ mark.hl::selection {
   align-items: center;
   gap: 3px;
   padding: 1px 5px;
-  border-radius: 5px;
-  font-size: 10px;
+  border-radius: var(--r-sm);
+  font-size: var(--fs-11);
   line-height: 1.5;
   color: var(--c-text-secondary);
   background: var(--c-bg-hover);
@@ -1874,8 +1874,8 @@ mark.hl::selection {
 }
 
 .annotation-kind-highlight {
-  color: #8a6100;
-  background: rgba(255, 205, 74, 0.24);
+  color: var(--c-highlight-text);
+  background: var(--c-highlight-bg);
 }
 
 .annotation-kind-note {
@@ -1883,15 +1883,11 @@ mark.hl::selection {
   background: var(--c-accent-subtle);
 }
 
-[data-theme="dark"] .annotation-kind-highlight {
-  color: #ffd76a;
-}
-
 .annotation-quote,
 .annotation-main {
   flex: 1;
   min-width: 0;
-  font-size: var(--fs-13, 13px);
+  font-size: var(--fs-13);
   line-height: 1.45;
   /* 原文可能很长：两行截断，用 title 看全文 */
   display: -webkit-box;
@@ -1914,7 +1910,7 @@ mark.hl::selection {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
-  font-size: var(--fs-11, 11px);
+  font-size: var(--fs-11);
   color: var(--c-text-tertiary);
 }
 
@@ -1941,16 +1937,16 @@ mark.hl::selection {
   z-index: 92;
   overflow-y: auto;
   padding: 12px 34px 12px 14px;
-  border-radius: var(--r-md, 12px);
+  border-radius: var(--r-btn);
   border: 1px solid var(--c-border-subtle);
   background: var(--c-bg-elevated);
   box-shadow: var(--shadow-popover);
-  animation: sel-bar-in 140ms var(--ease-out);
+  animation: sel-bar-in var(--dur-enter) var(--ease-out);
 }
 
 .footnote-text {
   margin: 0;
-  font-size: var(--fs-13, 13px);
+  font-size: var(--fs-13);
   line-height: 1.7;
   /* 注释是正文的延伸，不是辅助说明：按正文色，别用次级灰 */
   color: var(--c-text-primary);
@@ -1968,7 +1964,7 @@ mark.hl::selection {
   width: 24px;
   height: 24px;
   border: none;
-  border-radius: 7px;
+  border-radius: var(--r-sm);
   background: none;
   color: var(--c-text-tertiary);
   cursor: pointer;
