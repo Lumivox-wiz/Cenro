@@ -28,6 +28,20 @@ const DC_NS: &str = "http://purl.org/dc/elements/1.1/";
 const CSS_NAME: &str = "cenro-bilingual.css";
 const CSS_BODY: &str = ".cenro-tr {\n  display: block;\n  margin: 0.45em 0 1em;\n  padding: 0.35em 0.6em;\n  border-left: 2px solid #7aa2f7;\n  background: rgba(122, 162, 247, 0.08);\n  color: inherit;\n  font-size: 0.95em;\n  line-height: 1.65;\n}\n";
 
+/// 目标语言 → XML 的 `xml:lang`。设置页只有这四种；写死 `zh` 会把英文译文
+/// 标成中文，影响阅读器的语言属性与辅助技术。未知语言**报错**，不静默兜底成中文。
+pub fn xml_lang_of(target: &str) -> Result<&'static str> {
+    match target.trim() {
+        "简体中文" => Ok("zh-Hans"),
+        "繁體中文" => Ok("zh-Hant"),
+        "English" => Ok("en"),
+        "日本語" => Ok("ja"),
+        other => Err(AppError::Other(format!(
+            "不支持的译文语言「{other}」，无法生成双语 EPUB"
+        ))),
+    }
+}
+
 /// 一批译文的定位信息。字段与 `jobs::BatchText` 同名，命令层做一次转换——
 /// 让这个模块不依赖任务表的结构，单测也能直接喂样本。
 #[derive(Debug, Clone)]
@@ -180,7 +194,12 @@ fn escape_xml(s: &str) -> String {
 
 /// 插入点：块元素的结束标签之前。自闭合标签（`<p/>`）改写成
 /// `<p><span…></span></p>`，否则插进去的内容会落在块外。
-fn span_edit(source: &str, block: &Block, text: &str) -> Option<(usize, usize, String)> {
+fn span_edit(
+    source: &str,
+    block: &Block,
+    text: &str,
+    xml_lang: &str,
+) -> Option<(usize, usize, String)> {
     let bytes = source.as_bytes();
     if block.end > bytes.len() || block.start > block.end {
         return None;
@@ -195,7 +214,8 @@ fn span_edit(source: &str, block: &Block, text: &str) -> Option<(usize, usize, S
             block.start + rel,
             block.start + rel,
             format!(
-                "<span class=\"cenro-tr\" xml:lang=\"zh\">{}</span>",
+                "<span class=\"cenro-tr\" xml:lang=\"{}\">{}</span>",
+                xml_lang,
                 escape_xml(text)
             ),
         ));
@@ -205,7 +225,8 @@ fn span_edit(source: &str, block: &Block, text: &str) -> Option<(usize, usize, S
             block.end - 2,
             block.end - 2,
             format!(
-                "><span class=\"cenro-tr\" xml:lang=\"zh\">{}</span></{}>",
+                "><span class=\"cenro-tr\" xml:lang=\"{}\">{}</span></{}>",
+                xml_lang,
                 escape_xml(text),
                 block.tag
             ),
@@ -383,6 +404,7 @@ fn rewrite_chapter(
     href: &str,
     translated: &HashMap<usize, (String, String)>,
     css_href: &str,
+    xml_lang: &str,
     report: &mut ExportReport,
 ) -> Option<String> {
     let blocks = blocks_of(xhtml).ok()?;
@@ -400,7 +422,7 @@ fn rewrite_chapter(
             ));
             continue;
         }
-        if let Some(edit) = span_edit(xhtml, block, text) {
+        if let Some(edit) = span_edit(xhtml, block, text, xml_lang) {
             edits.push(edit);
             report.blocks += 1;
         }
@@ -411,16 +433,121 @@ fn rewrite_chapter(
     Some(add_css_link(&apply_edits(xhtml, edits), css_href))
 }
 
+/* ---------------- 测试交错点 ---------------- */
+
+// 把「锁已释放、文件 IO 还没开始」那一瞬钉住，验证别处能拿到数据库锁。
+#[cfg(test)]
+std::thread_local! {
+    static BEFORE_IO: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_before_io_hook(f: impl Fn() + 'static) {
+    BEFORE_IO.with(|slot| *slot.borrow_mut() = Some(Box::new(f)));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_before_io_hook() {
+    BEFORE_IO.with(|slot| *slot.borrow_mut() = None);
+}
+
+fn before_io() {
+    #[cfg(test)]
+    BEFORE_IO.with(|slot| {
+        if let Some(f) = slot.borrow().as_ref() {
+            f();
+        }
+    });
+}
+
+/// 真正写 ZIP。只被 `write_atomic` 调：单独抽出来是为了让临时文件的生命周期
+/// 只有一处管理，失败清理不会漏掉某条 `?` 早退路径。
+fn write_zip(
+    dest: &Path,
+    entries: &[(String, CompressionMethod, Vec<u8>)],
+    rootfile: &str,
+    changed: &HashMap<String, Vec<u8>>,
+    css_path: &str,
+) -> Result<()> {
+    let mut dst = ZipWriter::new(File::create(dest)?);
+    // ① mimetype 必须第一条且 STORED
+    dst.start_file(
+        "mimetype",
+        zip::write::SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+    )?;
+    dst.write_all(b"application/epub+zip")?;
+
+    // ② 其余原样复制，只替换改写过的 XHTML 与 OPF
+    for (name, method, bytes) in entries {
+        if name == "mimetype" {
+            continue;
+        }
+        let opts = zip::write::SimpleFileOptions::default().compression_method(*method);
+        dst.start_file(name, opts)?;
+        if name == rootfile {
+            let opf = crate::util::decode_text(bytes).0;
+            dst.write_all(rewrite_opf(&opf, CSS_NAME)?.as_bytes())?;
+        } else if let Some(out) = changed.get(name) {
+            dst.write_all(out)?;
+        } else {
+            dst.write_all(bytes)?;
+        }
+    }
+    // ③ 独立样式表：不改原书 CSS
+    dst.start_file(
+        css_path,
+        zip::write::SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+    )?;
+    dst.write_all(CSS_BODY.as_bytes())?;
+    dst.finish()?;
+    Ok(())
+}
+
+/// 先写临时文件，成功后原子重命名。任何一步失败都清理半成品——
+/// 用户看到的 `.epub` 要么完整可读，要么根本不存在，不会是一个打不开的空壳。
+fn write_atomic(
+    dest: &Path,
+    entries: &[(String, CompressionMethod, Vec<u8>)],
+    rootfile: &str,
+    changed: &HashMap<String, Vec<u8>>,
+    css_path: &str,
+) -> Result<()> {
+    if dest.exists() {
+        return Err(AppError::Other("目标文件已经存在，不会覆盖".into()));
+    }
+    let name = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("book.epub");
+    let tmp = dest.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
+    match write_zip(&tmp, entries, rootfile, changed, css_path) {
+        Ok(()) => {
+            if let Err(e) = std::fs::rename(&tmp, dest) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(AppError::Other(format!("导出文件落盘失败：{e}")));
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
 /// 生成双语 EPUB。`dest` 由调用方挑一个不重名的路径，本函数直接覆盖。
 pub fn export_bilingual(
     source: &Path,
     dest: &Path,
     batches: &[ChapterTranslation],
+    xml_lang: &str,
 ) -> Result<ExportReport> {
     if !source.is_file() {
         return Err(AppError::Other("原书文件不在本地，无法导出双语版".into()));
     }
 
+    before_io();
     let mut report = ExportReport::default();
     let mut src = ZipArchive::new(File::open(source)?)?;
 
@@ -468,6 +595,7 @@ pub fn export_bilingual(
             href,
             translated,
             &relative_css(href, &css_path),
+            xml_lang,
             &mut report,
         ) {
             Some(out) => {
@@ -480,37 +608,7 @@ pub fn export_bilingual(
         }
     }
 
-    let mut dst = ZipWriter::new(File::create(dest)?);
-    // ① mimetype 必须第一条且 STORED
-    dst.start_file(
-        "mimetype",
-        zip::write::SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
-    )?;
-    dst.write_all(b"application/epub+zip")?;
-
-    // ② 其余原样复制，只替换改写过的 XHTML 与 OPF
-    for (name, method, bytes) in &entries {
-        if name == "mimetype" {
-            continue;
-        }
-        let opts = zip::write::SimpleFileOptions::default().compression_method(*method);
-        dst.start_file(name, opts)?;
-        if name == &rootfile {
-            let opf = crate::util::decode_text(bytes).0;
-            dst.write_all(rewrite_opf(&opf, CSS_NAME)?.as_bytes())?;
-        } else if let Some(out) = changed.get(name) {
-            dst.write_all(out)?;
-        } else {
-            dst.write_all(bytes)?;
-        }
-    }
-    // ③ 独立样式表：不改原书 CSS
-    dst.start_file(
-        &css_path,
-        zip::write::SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
-    )?;
-    dst.write_all(CSS_BODY.as_bytes())?;
-    dst.finish()?;
+    write_atomic(dest, &entries, &rootfile, &changed, &css_path)?;
 
     if report.chapters == 0 {
         report
@@ -521,12 +619,12 @@ pub fn export_bilingual(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
 
     /// 三章小样：第二章有嵌套列表、第三章有自闭合段落，用来钉住块定位规则。
-    fn build_epub(path: &Path) {
+    pub(crate) fn build_epub(path: &Path) {
         let file = File::create(path).unwrap();
         let mut zip = zip::ZipWriter::new(file);
         let opts = zip::write::SimpleFileOptions::default();
@@ -635,7 +733,7 @@ mod tests {
                 ],
             ),
         ];
-        let report = export_bilingual(&src, &dst, &batches).unwrap();
+        let report = export_bilingual(&src, &dst, &batches, "zh-Hans").unwrap();
         assert_eq!(report.skipped, 0, "warnings: {:?}", report.warnings);
         assert_eq!(report.chapters, 2);
         assert_eq!(report.blocks, 7);
@@ -662,7 +760,7 @@ mod tests {
             .read_to_string(&mut buf)
             .unwrap();
         assert!(buf.contains(
-            "<p>雪停了。<span class=\"cenro-tr\" xml:lang=\"zh\">The snow stopped.</span></p>"
+            "<p>雪停了。<span class=\"cenro-tr\" xml:lang=\"zh-Hans\">The snow stopped.</span></p>"
         ));
         assert!(buf.contains("href=\"../cenro-bilingual.css\""));
         // ④ OPF identifier 换了，不会与原书撞车
@@ -705,7 +803,7 @@ mod tests {
                 &["She folded the letter.", "Wrong"],
             ),
         ];
-        let report = export_bilingual(&src, &dst, &batches).unwrap();
+        let report = export_bilingual(&src, &dst, &batches, "zh-Hans").unwrap();
         assert_eq!(report.blocks, 1);
         assert_eq!(report.skipped, 2, "第一章块 0 + 第二章块 1");
         assert_eq!(report.chapters, 1);
@@ -728,7 +826,7 @@ mod tests {
         let dst = d.join("bilingual.epub");
         build_epub(&src);
         let batches = vec![batch("txt:12", 0, &["甲"], &["A"])];
-        let report = export_bilingual(&src, &dst, &batches).unwrap();
+        let report = export_bilingual(&src, &dst, &batches, "zh-Hans").unwrap();
         assert_eq!(report.blocks, 0);
         assert_eq!(report.chapters, 0);
         assert!(report
@@ -750,7 +848,7 @@ mod tests {
             &["雪停了。"],
             &["A & B < C"],
         )];
-        let report = export_bilingual(&src, &dst, &batches).unwrap();
+        let report = export_bilingual(&src, &dst, &batches, "zh-Hans").unwrap();
         assert_eq!(report.blocks, 1);
         let mut archive = ZipArchive::new(File::open(&dst).unwrap()).unwrap();
         let mut xhtml = String::new();
@@ -776,7 +874,7 @@ mod tests {
             &["第一章", "雪停了。", "灯亮起来。"],
             &["Chapter One", "Snow stopped.", "Lights on."],
         )];
-        export_bilingual(&src, &dst, &batches).unwrap();
+        export_bilingual(&src, &dst, &batches, "zh-Hans").unwrap();
 
         let mut archive = ZipArchive::new(File::open(&dst).unwrap()).unwrap();
         for i in 0..archive.len() {
@@ -792,5 +890,101 @@ mod tests {
         assert!(archive.by_name("META-INF/container.xml").is_ok());
         assert!(archive.by_name("OEBPS/content.opf").is_ok());
         assert!(archive.by_name("OEBPS/cenro-bilingual.css").is_ok());
+    }
+
+    #[test]
+    fn xml_lang_is_mapped_for_all_four_targets() {
+        assert_eq!(xml_lang_of("简体中文").unwrap(), "zh-Hans");
+        assert_eq!(xml_lang_of("繁體中文").unwrap(), "zh-Hant");
+        assert_eq!(xml_lang_of("English").unwrap(), "en");
+        assert_eq!(xml_lang_of("日本語").unwrap(), "ja");
+        // 未知语言绝不静默伪装成中文
+        let err = xml_lang_of("Français").unwrap_err().to_string();
+        assert!(err.contains("不支持的译文语言"), "实际错误：{err}");
+    }
+
+    #[test]
+    fn all_four_languages_are_written_into_the_span() {
+        let d = dir();
+        let src = d.join("src.epub");
+        build_epub(&src);
+        let batches = vec![batch(
+            "OEBPS/text/c1.xhtml",
+            0,
+            &["第一章", "雪停了。", "灯亮起来。"],
+            &["Chapter One", "Snow stopped.", "Lights on."],
+        )];
+        for (target, lang) in [
+            ("简体中文", "zh-Hans"),
+            ("繁體中文", "zh-Hant"),
+            ("English", "en"),
+            ("日本語", "ja"),
+        ] {
+            let dst = d.join(format!("{lang}.epub"));
+            export_bilingual(&src, &dst, &batches, xml_lang_of(target).unwrap()).unwrap();
+            let mut archive = ZipArchive::new(File::open(&dst).unwrap()).unwrap();
+            let mut xhtml = String::new();
+            archive
+                .by_name("OEBPS/text/c1.xhtml")
+                .unwrap()
+                .read_to_string(&mut xhtml)
+                .unwrap();
+            assert!(
+                xhtml.contains(&format!("xml:lang=\"{lang}\"")),
+                "{target} 没有写成 {lang}"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_write_leaves_no_partial_epub() {
+        let d = dir();
+        let dest = d.join("broken.epub");
+        let entries = vec![
+            (
+                "mimetype".to_string(),
+                CompressionMethod::Stored,
+                b"application/epub+zip".to_vec(),
+            ),
+            (
+                "META-INF/container.xml".to_string(),
+                CompressionMethod::Deflated,
+                br#"<container/>"#.to_vec(),
+            ),
+            // 非法 OPF：rewrite_opf 会在写 ZIP 中途报错
+            (
+                "OEBPS/content.opf".to_string(),
+                CompressionMethod::Deflated,
+                b"<package><unclosed".to_vec(),
+            ),
+        ];
+        assert!(write_atomic(
+            &dest,
+            &entries,
+            "OEBPS/content.opf",
+            &HashMap::new(),
+            "OEBPS/cenro-bilingual.css",
+        )
+        .is_err());
+        assert!(!dest.exists(), "失败后不能留下看起来完整的 .epub");
+        let leftovers: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "临时文件没清理：{leftovers:?}");
+    }
+
+    #[test]
+    fn an_existing_destination_is_never_overwritten() {
+        let d = dir();
+        let src = d.join("src.epub");
+        let dest = d.join("bilingual.epub");
+        build_epub(&src);
+        std::fs::write(&dest, b"user's own file").unwrap();
+
+        let batches = vec![batch("OEBPS/text/c1.xhtml", 0, &["第一章"], &["One"])];
+        assert!(export_bilingual(&src, &dest, &batches, "en").is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"user's own file");
     }
 }

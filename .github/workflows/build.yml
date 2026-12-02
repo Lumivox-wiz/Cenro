@@ -2,6 +2,10 @@ name: build
 
 on:
   push:
+    # 直接推 main 也要跑测试：只在 tag 上跑的话，普通提交的 CI 状态是空的，
+    # 评审者看到的「通过」只是本地自检，不是 GitHub Actions 的结果
+    branches:
+      - main
     tags:
       - "v*"
   pull_request:

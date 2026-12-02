@@ -1273,6 +1273,73 @@ impl From<&TranslateConfig> for ConfigSnapshot {
     }
 }
 
+/// 导出双语 EPUB 时的配置身份：决定「哪些任务的译文能混进同一本书」。
+///
+/// 只按 `target / kind / mode / prompt_version`——它们是「翻成什么样」。
+/// **不含 endpoint / model / api_key**：那些是「谁翻的」。同一本书换了推理模型后
+/// 继续翻下一章是正常用法，硬隔离会让用户拿到缺章的书。
+/// 同一块被多个同配置任务翻过时，按任务创建时间先到先得（确定性）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportConfig {
+    pub target: String,
+    pub kind: String,
+    pub mode: String,
+    pub prompt_version: i64,
+}
+
+/// 读一个任务的配置身份。用户点导出时以它所在的 job_id 为基准。
+pub fn export_config_of(conn: &Connection, job_id: &str) -> Result<ExportConfig> {
+    let (config, prompt_version): (String, i64) = conn.query_row(
+        "SELECT config_json, prompt_version FROM translation_jobs WHERE id = ?1",
+        params![job_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let snap: ConfigSnapshot = serde_json::from_str(&config)
+        .map_err(|e| AppError::Other(format!("任务的配置快照损坏：{e}")))?;
+    Ok(ExportConfig {
+        target: snap.target,
+        kind: snap.kind.as_str().to_string(),
+        mode: snap.mode.as_str().to_string(),
+        prompt_version,
+    })
+}
+
+/// 这本书里与基准配置一致的任务 id，按创建时间 + id 排。
+/// 不同目标语言 / 场景 / 风格 / 提示词版本的任务一律排除。
+pub fn export_job_ids(
+    conn: &Connection,
+    book_id: &str,
+    base: &ExportConfig,
+) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, config_json, prompt_version FROM translation_jobs
+          WHERE book_id = ?1 ORDER BY created_at, id",
+    )?;
+    let rows = stmt.query_map(params![book_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, config, prompt_version) = row?;
+        let snap: ConfigSnapshot = match serde_json::from_str(&config) {
+            Ok(s) => s,
+            Err(_) => continue, // 一条坏快照不该让整本书都导不出来
+        };
+        if prompt_version == base.prompt_version
+            && snap.target == base.target
+            && snap.kind.as_str() == base.kind
+            && snap.mode.as_str() == base.mode
+        {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
 fn sha16(text: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(text.as_bytes());

@@ -1486,15 +1486,17 @@ mod tests {
     fn status_change_during_request(fx: &Fixture, set_to: &'static str, expected: &str) {
         let srv = server_with_delay(
             vec![(200, ok_body(&["甲"])), (200, ok_body(&["乙"]))],
-            Duration::from_millis(150),
+            Duration::from_millis(400),
         );
         fx.seed_job("j1", &srv.url, &[&["a"], &["b"], &["c"]]);
 
-        let runtime = Arc::clone(&fx.runtime);
+        // 同步点必须是「请求已经发出」，而不是「控制块已安装」——
+        // 后者早于发请求，并行测试负载一高就会变成 hits==0 或 hits==2 的偶发失败。
+        let hits = Arc::clone(&srv.hits);
         let conn = fx.other_conn();
         let changer = std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(2);
-            while runtime.control_of("j1").is_none() && Instant::now() < deadline {
+            while hits.load(AtomicOrdering::SeqCst) == 0 && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(1));
             }
             conn.execute(

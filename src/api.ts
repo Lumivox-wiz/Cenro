@@ -512,6 +512,11 @@ export interface BilingualExportReport {
   /** 原文与任务记录不一致而跳过的段数 */
   skipped: number;
   job_count: number;
+  /** 本次导出的目标语言与写进 EPUB 的 xml:lang */
+  target_lang: string;
+  xml_lang: string;
+  /** 导出耗时，供性能记录 */
+  elapsed_ms: number;
   warnings: string[];
 }
 

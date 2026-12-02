@@ -2506,42 +2506,49 @@ pub fn probe_translation_services() -> crate::probe::ProbeReport {
 #[derive(Debug, serde::Serialize)]
 pub struct BilingualExportReport {
     pub path: String,
+    /// 本次导出的目标语言（设置页原文），用于确认没有混入别的语言
+    pub target_lang: String,
+    /// 写进每个译文 span 的 xml:lang
+    pub xml_lang: String,
     /// 改写了多少章
     pub chapters: usize,
     /// 插进去多少段译文
     pub blocks: usize,
     /// 原文对不上而跳过的段数
     pub skipped: usize,
-    /// 汇总了多少个任务
+    /// 汇总了多少个同配置任务
     pub job_count: usize,
+    /// 从读库到写完文件的耗时，供性能记录
+    pub elapsed_ms: u64,
     pub warnings: Vec<String>,
 }
 
-/// 把这本书**所有任务**里已完成的批次汇成一本双语 EPUB。
-///
-/// 参数是 job_id 而不是 book_id：用户是从某条任务的卡片上点「导出」的，
-/// 但期望拿到的是整本书（已译章节全在里面），不是只有那一章。
-#[tauri::command]
-pub fn export_bilingual_epub(
-    state: State<'_, AppState>,
-    job_id: String,
-    dir: String,
-) -> Result<BilingualExportReport> {
-    let target = std::path::Path::new(&dir);
-    if !target.is_dir() {
-        return Err(AppError::Other("目标目录不存在".into()));
-    }
+/// 锁内读到的纯数据快照。**不带任何数据库连接**：ZIP 处理期间必须无锁。
+#[derive(Debug)]
+struct BilingualSnapshot {
+    book_path: String,
+    book_title: String,
+    job_ids: Vec<String>,
+    batches: Vec<crate::epub_export::ChapterTranslation>,
+    config: crate::jobs::ExportConfig,
+    xml_lang: String,
+}
 
-    let conn = lock_conn(&state)?;
+/// 读导出所需的一切。必须在数据库锁内调用，返回的快照可以带出锁外。
+///
+/// 配置隔离：以用户点击的 `job_id` 为基准，只汇总 `target / kind / mode /
+/// prompt_version` 相同的任务。endpoint 与 model 不参与分组——换了推理服务后
+/// 继续翻下一章是正常用法，硬隔离会得到缺章的书。
+fn bilingual_snapshot(conn: &rusqlite::Connection, job_id: &str) -> Result<BilingualSnapshot> {
     let book_id: String = conn
         .query_row(
             "SELECT book_id FROM translation_jobs WHERE id = ?1",
-            [&job_id],
+            [job_id],
             |r| r.get(0),
         )
         .optional()?
         .ok_or_else(|| AppError::Other("这个任务已经不在了".into()))?;
-    let book = db::get_book(&conn, &book_id)?
+    let book = db::get_book(conn, &book_id)?
         .ok_or_else(|| AppError::Other("这本书已经不在书架里".into()))?;
     if book.format != BookFormat::Epub {
         return Err(AppError::Other(
@@ -2549,18 +2556,13 @@ pub fn export_bilingual_epub(
         ));
     }
 
-    // 汇总该书所有任务，按 task_type 与创建顺序排：同一块被多个任务覆盖时先到先得
-    let job_ids = {
-        let mut stmt = conn.prepare(
-            "SELECT id FROM translation_jobs WHERE book_id = ?1 ORDER BY created_at, id",
-        )?;
-        stmt.query_map([&book_id], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
+    let config = crate::jobs::export_config_of(conn, job_id)?;
+    let xml_lang = crate::epub_export::xml_lang_of(&config.target)?.to_string();
+    let job_ids = crate::jobs::export_job_ids(conn, &book_id, &config)?;
 
     let mut batches = Vec::new();
     for id in &job_ids {
-        for b in crate::jobs::job_text(&conn, id)? {
+        for b in crate::jobs::job_text(conn, id)? {
             if b.status != "completed" {
                 continue;
             }
@@ -2574,37 +2576,87 @@ pub fn export_bilingual_epub(
     }
     if batches.is_empty() {
         return Err(AppError::Other(
-            "这本书还没有译完的批次，先翻一章再导出".into(),
+            "这本书还没有同配置的译完批次，先翻一章再导出".into(),
         ));
     }
 
-    let source = std::path::Path::new(&book.path);
+    Ok(BilingualSnapshot {
+        book_path: book.path,
+        book_title: book.title,
+        job_ids,
+        batches,
+        config,
+        xml_lang,
+    })
+}
+
+/// 可被单测直接调用的可测试路径：接受 `Arc<Mutex<Connection>>` 而不是 Tauri State。
+///
+/// 数据库锁只覆盖 `bilingual_snapshot`。ZIP 解包、XHTML 改写、打包全部在锁外——
+/// 一本几十 MB 的书导出时，书架、进度保存、标注都不该排队等它。
+fn export_with_db(
+    db: &std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>,
+    job_id: &str,
+    dir: &std::path::Path,
+) -> Result<BilingualExportReport> {
+    let started = std::time::Instant::now();
+    let snap = {
+        let conn = db
+            .lock()
+            .map_err(|_| AppError::Other("数据库忙".into()))?;
+        bilingual_snapshot(&conn, job_id)?
+    };
+
+    let source = std::path::Path::new(&snap.book_path);
     let stem = source
         .file_stem()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
-        .unwrap_or(&book.title);
-    let mut dest = target.join(format!("{stem}（双语）.epub"));
-    // 不覆盖已有文件：与批量导出同一条规矩
+        .unwrap_or(&snap.book_title);
+    // 文件名带目标语言：用户拿到文件就知道是哪一版，不必打开猜
+    let mut dest = dir.join(format!("{stem}（双语·{}）.epub", snap.config.target));
     for n in 1..1000 {
         if !dest.exists() {
             break;
         }
-        dest = target.join(format!("{stem}（双语）({n}).epub"));
+        dest = dir.join(format!("{stem}（双语·{}）({n}).epub", snap.config.target));
     }
     if dest.exists() {
         return Err(AppError::Other("这个目录里同名文件太多，换个文件夹".into()));
     }
 
-    let report = crate::epub_export::export_bilingual(source, &dest, &batches)?;
+    let report = crate::epub_export::export_bilingual(
+        source,
+        &dest,
+        &snap.batches,
+        &snap.xml_lang,
+    )?;
     Ok(BilingualExportReport {
         path: dest.to_string_lossy().into_owned(),
+        target_lang: snap.config.target,
+        xml_lang: snap.xml_lang,
         chapters: report.chapters,
         blocks: report.blocks,
         skipped: report.skipped,
-        job_count: job_ids.len(),
+        job_count: snap.job_ids.len(),
+        elapsed_ms: started.elapsed().as_millis() as u64,
         warnings: report.warnings,
     })
+}
+
+/// 把这本书里与这条任务**同配置**的已译批次汇成一本双语 EPUB。
+/// 参数是 job_id 而不是 book_id：用户从某条任务卡片点导出，但期望拿到整本书。
+#[tauri::command]
+pub fn export_bilingual_epub(
+    state: State<'_, AppState>,
+    job_id: String,
+    dir: String,
+) -> Result<BilingualExportReport> {
+    let target = std::path::Path::new(&dir);
+    if !target.is_dir() {
+        return Err(AppError::Other("目标目录不存在".into()));
+    }
+    export_with_db(&state.db, &job_id, target)
 }
 
 /// Key 的存放状态。前端只拿到「配没配」和「存在哪种后端」，永远拿不到 Key 本身。
@@ -2782,5 +2834,181 @@ mod cover_rebuild_tests {
         assert_eq!(book.cover_state, CoverState::Placeholder);
         // 关键：不能留着指向已删文件的路径，否则前端仍是裂图
         assert!(book.cover_path.is_none());
+    }
+}
+
+#[cfg(test)]
+mod bilingual_export_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
+    use std::time::{Duration, Instant};
+
+    fn fixture() -> (Arc<Mutex<rusqlite::Connection>>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("cenro-export-cmd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = crate::db::open(&dir.join("test.db")).unwrap();
+        crate::db::init(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO books (id, type, format, path, size, mtime, title, added_at)
+             VALUES ('b1', 'novel', 'epub', '/tmp/b1.epub', 1, 0, '书', 0)",
+            [],
+        )
+        .unwrap();
+        (Arc::new(Mutex::new(conn)), dir)
+    }
+
+    fn add_job(
+        conn: &rusqlite::Connection,
+        id: &str,
+        created: i64,
+        target: &str,
+        kind: &str,
+        mode: &str,
+        version: i64,
+    ) {
+        let config = serde_json::json!({
+            "endpoint": "http://127.0.0.1:5001/v1/chat/completions",
+            "model": "model-a",
+            "target": target,
+            "kind": kind,
+            "mode": mode,
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO translation_jobs
+               (id, book_id, task_type, status, scope_key, config_hash, config_json,
+                prompt_version, total_batches, created_at, updated_at)
+             VALUES (?1, 'b1', 'epub', 'completed', 'all', ?2, ?3, ?4, 1, ?5, ?5)",
+            rusqlite::params![id, format!("hash-{id}"), config, version, created],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn export_keeps_only_the_clicked_jobs_config_group() {
+        let (db, _dir) = fixture();
+        let conn = db.lock().unwrap();
+        add_job(&conn, "base", 1, "简体中文", "prose", "fluent", 2);
+        add_job(&conn, "other-lang", 2, "English", "prose", "fluent", 2);
+        add_job(&conn, "other-kind", 3, "简体中文", "bubble", "fluent", 2);
+        add_job(&conn, "other-mode", 4, "简体中文", "prose", "literal", 2);
+        add_job(&conn, "old-prompt", 5, "简体中文", "prose", "fluent", 1);
+        add_job(&conn, "same-later", 6, "简体中文", "prose", "fluent", 2);
+
+        let base = crate::jobs::export_config_of(&conn, "base").unwrap();
+        assert_eq!(base.target, "简体中文");
+        let ids = crate::jobs::export_job_ids(&conn, "b1", &base).unwrap();
+        assert_eq!(ids, vec!["base", "same-later"]);
+
+        let english = crate::jobs::export_config_of(&conn, "other-lang").unwrap();
+        assert_eq!(
+            crate::jobs::export_job_ids(&conn, "b1", &english).unwrap(),
+            vec!["other-lang"]
+        );
+    }
+
+    #[test]
+    fn database_lock_is_free_during_file_io() {
+        let (db, dir) = fixture();
+        let src = dir.join("b1.epub");
+        std::fs::write(&src, b"not a real epub").unwrap();
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "UPDATE books SET path = ?1 WHERE id = 'b1'",
+                [src.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+            add_job(&conn, "j1", 1, "简体中文", "prose", "fluent", 2);
+            // 必须有一条已完成批次，否则 snapshot 阶段就返回，钩子永远不触发
+            conn.execute(
+                "INSERT INTO translation_job_batches
+                   (job_id, seq, status, chapter_ref, block_index, source_hash,
+                    source_text, translated_text, updated_at)
+                 VALUES ('j1', 0, 'completed', 'href:OEBPS/text/c1.xhtml', 0, 'h', ?1, ?2, 0)",
+                rusqlite::params!["[\"第一章\"]", "[\"One\"]"],
+            )
+            .unwrap();
+        }
+
+        let barrier = Arc::new(Barrier::new(2));
+        let hook_barrier = Arc::clone(&barrier);
+        crate::epub_export::set_before_io_hook(move || {
+            hook_barrier.wait();
+            std::thread::sleep(Duration::from_millis(200));
+        });
+
+        let check_db = Arc::clone(&db);
+        let got = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&got);
+        let checker = std::thread::spawn(move || {
+            barrier.wait();
+            let start = Instant::now();
+            let _guard = check_db.lock().unwrap();
+            flag.store(start.elapsed() < Duration::from_millis(100), Ordering::SeqCst);
+        });
+
+        // 假 EPUB 会在 hook 之后解析失败；这里只关心锁的行为
+        let _ = export_with_db(&db, "j1", &dir);
+        checker.join().unwrap();
+        crate::epub_export::clear_before_io_hook();
+
+        assert!(
+            got.load(Ordering::SeqCst),
+            "ZIP 处理期间数据库锁没放开"
+        );
+    }
+
+    #[test]
+    fn report_identifies_the_exported_language() {
+        let (db, dir) = fixture();
+        let src = dir.join("b1.epub");
+        crate::epub_export::tests::build_epub(&src);
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "UPDATE books SET path = ?1 WHERE id = 'b1'",
+                [src.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+            add_job(&conn, "j1", 1, "English", "prose", "fluent", 2);
+            conn.execute(
+                "INSERT INTO translation_job_batches
+                   (job_id, seq, status, chapter_ref, block_index, source_hash,
+                    source_text, translated_text, updated_at)
+                 VALUES ('j1', 0, 'completed', 'href:OEBPS/text/c1.xhtml', 0, 'h', ?1, ?2, 0)",
+                rusqlite::params![
+                    serde_json::to_string(&["第一章", "雪停了。", "灯亮起来。"]).unwrap(),
+                    serde_json::to_string(&["Chapter One", "Snow stopped.", "Lights on."]).unwrap(),
+                ],
+            )
+            .unwrap();
+        }
+
+        let report = export_with_db(&db, "j1", &dir).unwrap();
+        assert_eq!(report.target_lang, "English");
+        assert_eq!(report.xml_lang, "en");
+        assert_eq!(report.job_count, 1);
+        assert_eq!(report.blocks, 3);
+        // 性能记录点：三章小样的端到端耗时与产物大小
+        println!(
+            "PERF bilingual export: {} bytes, {} ms",
+            std::fs::metadata(&report.path).unwrap().len(),
+            report.elapsed_ms
+        );
+        assert!(report.path.contains("English"));
+        assert!(std::path::Path::new(&report.path).is_file());
+
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&report.path).unwrap()).unwrap();
+        let mut xhtml = String::new();
+        use std::io::Read;
+        archive
+            .by_name("OEBPS/text/c1.xhtml")
+            .unwrap()
+            .read_to_string(&mut xhtml)
+            .unwrap();
+        assert!(xhtml.contains("xml:lang=\"en\""));
+        assert!(!xhtml.contains("xml:lang=\"zh\""));
     }
 }
