@@ -18,6 +18,35 @@ pub struct CoverOutcome {
     pub state: CoverState,
 }
 
+/* ---------------- 测试交错点 ---------------- */
+
+// 和 backup / epub_export 的同名钩子一个用途：钉住「封面开始生成」这一瞬，
+// 用来验证调用方此时**没有**攥着数据库锁（生成封面要解包 + 解码，几百毫秒起）。
+#[cfg(test)]
+std::thread_local! {
+    static BEFORE_GENERATE: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_before_generate_hook(f: impl Fn() + 'static) {
+    BEFORE_GENERATE.with(|slot| *slot.borrow_mut() = Some(Box::new(f)));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_before_generate_hook() {
+    BEFORE_GENERATE.with(|slot| *slot.borrow_mut() = None);
+}
+
+fn before_generate() {
+    #[cfg(test)]
+    BEFORE_GENERATE.with(|slot| {
+        if let Some(f) = slot.borrow().as_ref() {
+            f();
+        }
+    });
+}
+
 /// 按格式分治：
 /// - TXT / PDF 在 P1 不产出真实封面（PDF 首页渲染需要 PDF 引擎，P1 未引入）
 /// - EPUB 走 zip 内启发式找封面图
@@ -29,6 +58,7 @@ pub fn generate(
     source: &Path,
     cache_dir: &Path,
 ) -> CoverOutcome {
+    before_generate();
     match format {
         BookFormat::Txt | BookFormat::Pdf => CoverOutcome {
             path: None,

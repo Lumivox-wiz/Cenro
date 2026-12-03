@@ -3,7 +3,6 @@ use roxmltree::Document;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Read;
 use std::path::Path;
 use zip::ZipArchive;
 
@@ -26,7 +25,7 @@ pub struct EpubMeta {
 fn read_text(archive: &mut ZipArchive<File>, name: &str) -> Result<String> {
     let mut entry = archive.by_name(name)?;
     let declared = entry.size();
-    let mut buf = crate::util::read_entry_limited(&mut entry, declared, name)?;
+    let buf = crate::util::read_entry_limited(&mut entry, declared, name)?;
     let (text, _) = crate::util::decode_text(&buf);
     Ok(text)
 }
@@ -210,7 +209,7 @@ pub fn resource(
     };
     let mut entry = archive.by_name(&name)?;
     let declared = entry.size();
-    let mut buf = crate::util::read_entry_limited(&mut entry, declared, &name)?;
+    let buf = crate::util::read_entry_limited(&mut entry, declared, &name)?;
     std::fs::write(&out, &buf)?;
     Ok(out)
 }

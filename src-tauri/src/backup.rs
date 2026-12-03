@@ -229,7 +229,11 @@ pub fn export_from_snapshot(
     })
 }
 
-/// 本地导出：快照 + 打包。锁的持有者应当只在取快照那一瞬间持有它。
+/// 本地导出：快照 + 打包一步到位。
+///
+/// **只给测试与离线工具用**——它要求调用方把 `&Connection` 借给它，也就是说
+/// 整趟打包期间确实握着连接。应用里的「导出备份」走 `commands::export_with_db`：
+/// 锁内取快照、锁外打包，两步分开。
 pub fn export(
     conn: &Connection,
     cover_dir: &Path,

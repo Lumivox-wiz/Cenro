@@ -13,6 +13,8 @@
 //! （直译 / 通顺 / 文学）。1.0.x 只有一份「这些是漫画气泡里的短句」，
 //! 接小说时会把整段叙述压成对话体——那是模板与内容错配，不是模型不行。
 
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -388,14 +390,21 @@ pub fn cache_lookup(
     let mut hits: Vec<Option<String>> = vec![None; texts.len()];
     let mut misses: Vec<usize> = Vec::new();
 
+    // 语句只编译一次：原来每条都走一遍 prepare（一页几十句就是几十次解析 + 规划）。
+    // 编译失败按「全部未命中」处理——缓存是加速层，读不了不代表不能翻。
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT target FROM translation_cache
+         WHERE src_hash = ?1 AND src_lang = '' AND tgt_lang = ?2
+           AND provider = ?3 AND prompt_version = ?4
+           AND kind = ?5 AND mode = ?6",
+    ) else {
+        return (hits, (0..texts.len()).collect());
+    };
+
     for (i, text) in texts.iter().enumerate() {
         let key = hash_text(text);
-        let hit: Option<String> = conn
+        let hit: Option<String> = stmt
             .query_row(
-                "SELECT target FROM translation_cache
-                 WHERE src_hash = ?1 AND src_lang = '' AND tgt_lang = ?2
-                   AND provider = ?3 AND prompt_version = ?4
-                   AND kind = ?5 AND mode = ?6",
                 rusqlite::params![key, cfg.target, provider, PROMPT_VERSION, kind, mode],
                 |r| r.get(0),
             )
@@ -426,6 +435,139 @@ pub fn combine(
     }
 }
 
+/* ---------------- 在途合并 ---------------- */
+
+/// 同一句正在被另一条链路翻：后来的调用等它的结果，而不是再发一次。
+///
+/// 真实场景：漫画连翻两页，两页里有同一句拟声词；或者用户手快点了两下「翻译本页」。
+/// 每次都是一次 7B 推理，重复发出去既慢又可能给出两个不同的译文——同一句在不同页上
+/// 翻成两样，比慢更糟。
+///
+/// 只合并「同端点 + 同模型 + 同目标语 + 同提示词版本 + 同场景 + 同风格」的同句，
+/// 与缓存主键同一套口径：能被缓存复用的，才值得合并。
+struct Flight {
+    slot: Mutex<Slot>,
+    cv: Condvar,
+}
+
+enum Slot {
+    /// 有人正在翻
+    Running,
+    /// 拿到结果（空串也是结果：模型没给出这一行）
+    Done(String),
+    /// 放弃（请求失败 / 超时 / 线程崩了），等待方自己翻
+    Abandoned,
+}
+
+fn flights() -> &'static Mutex<HashMap<String, Arc<Flight>>> {
+    static FLIGHTS: OnceLock<Mutex<HashMap<String, Arc<Flight>>>> = OnceLock::new();
+    FLIGHTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+enum Claim {
+    /// 由我发请求
+    Owner(Arc<Flight>),
+    /// 别人在翻，我等他的结果
+    Waiter(Arc<Flight>),
+}
+
+fn claim(key: String) -> Claim {
+    // 中毒也照常继续：一条链路 panic 不该让之后所有翻译都翻不了
+    let mut map = match flights().lock() {
+        Ok(m) => m,
+        Err(e) => e.into_inner(),
+    };
+    if let Some(f) = map.get(&key) {
+        return Claim::Waiter(Arc::clone(f));
+    }
+    let f = Arc::new(Flight {
+        slot: Mutex::new(Slot::Running),
+        cv: Condvar::new(),
+    });
+    map.insert(key, Arc::clone(&f));
+    Claim::Owner(f)
+}
+
+/// 等别人的结果。返回 `None` 表示「别等了，自己翻」。
+fn wait_for(f: &Flight, limit: Duration) -> Option<String> {
+    let mut slot = f.slot.lock().ok()?;
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        match &*slot {
+            Slot::Done(t) => return Some(t.clone()),
+            Slot::Abandoned => return None,
+            Slot::Running => {}
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            // 对方卡死：不再等，宁愿自己再发一次
+            return None;
+        }
+        let (next, _) = f.cv.wait_timeout(slot, left).ok()?;
+        slot = next;
+    }
+}
+
+/// 归我翻的那几条。`Drop` 负责收尾——**请求失败那条路也必须是干净的**，
+/// 否则等待方会一直挂到超时。
+#[derive(Default)]
+struct Owned {
+    entries: Vec<(String, Arc<Flight>)>,
+}
+
+impl Owned {
+    fn publish(&self, results: &[String]) {
+        for (i, (_, f)) in self.entries.iter().enumerate() {
+            if let Ok(mut slot) = f.slot.lock() {
+                *slot = Slot::Done(results.get(i).cloned().unwrap_or_default());
+            }
+            f.cv.notify_all();
+        }
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        let mut map = match flights().lock() {
+            Ok(m) => m,
+            Err(e) => e.into_inner(),
+        };
+        for (key, f) in &self.entries {
+            // 已经 publish 过的保持 Done；没拿到的标成放弃，让等待方自己翻
+            if let Ok(mut slot) = f.slot.lock() {
+                if matches!(*slot, Slot::Running) {
+                    *slot = Slot::Abandoned;
+                }
+            }
+            // 只在还指向自己时才删：期间的后来者可能已经重新登记了同一个键
+            if let Some(cur) = map.get(key) {
+                if Arc::ptr_eq(cur, f) {
+                    map.remove(key);
+                }
+            }
+            f.cv.notify_all();
+        }
+    }
+}
+
+/// 在途登记只需要一个「同一句」的身份，不必与缓存主键逐字一致，
+/// 但两边的维度必须对齐，否则会出现「缓存认为不同、在途认为相同」的错合并。
+fn flight_key(cfg: &TranslateConfig, text: &str) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}",
+        hash_text(text),
+        cache_provider(&cfg.endpoint, &cfg.model),
+        cfg.target,
+        PROMPT_VERSION,
+        cfg.kind.as_str(),
+        cfg.mode.as_str()
+    )
+}
+
+/// 等别人结果的上限。必须比单次请求超时（90 秒）宽一点：
+/// 否则对方还没失败，这边已经放弃又发了一次，等于没合并。
+const FLIGHT_WAIT: Duration = Duration::from_secs(120);
+
 /// 阅读器那条链路的完整流程：**查缓存（持锁）→ 网络（放锁）→ 写缓存（持锁）**。
 ///
 /// 放在这里而不是命令层，是因为「网络期间必须放锁」这条约束需要一条能被单测
@@ -435,35 +577,93 @@ pub fn combine(
 /// 锁失败分两处处理：查缓存失败直接报错（没有缓存可读，继续翻没意义）；
 /// 写缓存失败只忽略（译文已经拿到了，缓存只是加速层，不能成为单点故障）。
 pub fn translate_with_db(
-    db: &std::sync::Mutex<rusqlite::Connection>,
+    db: &Mutex<rusqlite::Connection>,
     cfg: &TranslateConfig,
     texts: &[String],
 ) -> Result<TranslateOutcome> {
-    let (hits, misses) = {
+    let (mut hits, misses) = {
         let conn = db.lock().map_err(|_| AppError::Other("数据库忙".into()))?;
         cache_lookup(&conn, cfg, texts)
     };
     if misses.is_empty() {
-        return Ok(combine(hits, &misses, &[], 0));
+        return Ok(TranslateOutcome {
+            texts: hits.into_iter().map(|t| t.unwrap_or_default()).collect(),
+            batches: 0,
+        });
     }
 
-    let batch: Vec<String> = misses.iter().map(|&i| texts[i].clone()).collect();
-    let res = translate(cfg, &batch)?;
-
-    let pairs: Vec<(String, String)> = misses
-        .iter()
-        .enumerate()
-        .map(|(slot, &idx)| {
-            (
-                texts[idx].clone(),
-                res.texts.get(slot).cloned().unwrap_or_default(),
-            )
-        })
-        .collect();
-    if let Ok(conn) = db.lock() {
-        let _ = cache_store(&conn, cfg, &pairs);
+    // 1) 同一批里重复的句子只发一次：漫画一页里同一句拟声词出现两三次很常见，
+    //    重复发出去既浪费一次推理，还可能拿回两份不一样的译文。
+    let mut first_of: HashMap<&str, usize> = HashMap::new();
+    let mut uniq: Vec<usize> = Vec::new();
+    for &i in &misses {
+        let text = texts[i].as_str();
+        if !first_of.contains_key(text) {
+            first_of.insert(text, i);
+            uniq.push(i);
+        }
     }
-    Ok(combine(hits, &misses, &res.texts, res.batches))
+
+    // 2) 已经有人在翻的直接等；剩下的归我发
+    let mut owned = Owned::default();
+    let mut mine: Vec<usize> = Vec::new();
+    for &i in &uniq {
+        let key = flight_key(cfg, &texts[i]);
+        match claim(key.clone()) {
+            Claim::Owner(f) => {
+                owned.entries.push((key, f));
+                mine.push(i);
+            }
+            Claim::Waiter(f) => {
+                if let Some(t) = wait_for(&f, FLIGHT_WAIT) {
+                    if !t.is_empty() {
+                        hits[i] = Some(t);
+                    }
+                }
+                // 对方放弃或超时：这一句只能自己来
+                if hits[i].is_none() {
+                    mine.push(i);
+                }
+            }
+        }
+    }
+
+    let mut batches = 0;
+    if !mine.is_empty() {
+        let batch: Vec<String> = mine.iter().map(|&i| texts[i].clone()).collect();
+        // 失败时 `owned` 的 Drop 会把等待方唤醒（标成 Abandoned），不会挂死
+        let res = translate(cfg, &batch)?;
+        batches = res.batches;
+        owned.publish(&res.texts);
+        for (slot, &i) in mine.iter().enumerate() {
+            hits[i] = Some(res.texts.get(slot).cloned().unwrap_or_default());
+        }
+
+        let pairs: Vec<(String, String)> = mine
+            .iter()
+            .enumerate()
+            .map(|(slot, &i)| (texts[i].clone(), res.texts.get(slot).cloned().unwrap_or_default()))
+            .collect();
+        if let Ok(conn) = db.lock() {
+            let _ = cache_store(&conn, cfg, &pairs);
+        }
+    }
+
+    // 3) 重复出现的句子跟着第一次出现的结果走
+    for &i in &misses {
+        if hits[i].is_none() {
+            if let Some(&first) = first_of.get(texts[i].as_str()) {
+                if first != i {
+                    hits[i] = hits[first].clone();
+                }
+            }
+        }
+    }
+
+    Ok(TranslateOutcome {
+        texts: hits.into_iter().map(|t| t.unwrap_or_default()).collect(),
+        batches,
+    })
 }
 
 /// 尽力写缓存，返回写进去的条数。
@@ -471,7 +671,29 @@ pub fn translate_with_db(
 /// **调用方应当在事务外调它**（设计 6.4）：缓存是加速层，它失败不该让任务卡住；
 /// 反过来「缓存写成功但批次没提交」也可以接受——下一轮任务会再写一次。
 /// 所以这里对每一行的失败都只忽略，不往上冒错。
+///
+/// 整批包一个事务：20 条 INSERT 各自提交就是 20 次 fsync，在机械盘上能差出几十毫秒。
+/// 用 `unchecked_transaction` 是因为签名是 `&Connection`（任务引擎共享借用），
+/// 而「不在事务里调」本来就是这个函数的前提。
 pub fn cache_store(
+    conn: &rusqlite::Connection,
+    cfg: &TranslateConfig,
+    pairs: &[(String, String)],
+) -> usize {
+    match conn.unchecked_transaction() {
+        Ok(tx) => {
+            let n = store_rows(&tx, cfg, pairs);
+            if tx.commit().is_err() {
+                // 提交失败等于没写；不报错（缓存不该成为单点故障）
+                return 0;
+            }
+            n
+        }
+        Err(_) => store_rows(conn, cfg, pairs),
+    }
+}
+
+fn store_rows(
     conn: &rusqlite::Connection,
     cfg: &TranslateConfig,
     pairs: &[(String, String)],
@@ -1151,6 +1373,83 @@ mod tests {
         );
 
         assert_eq!(thread.join().unwrap().texts, vec!["你好"]);
+    }
+
+    /// 同一句已经在路上时，后来的调用只等结果，不再发第二次请求。
+    ///
+    /// 场景：漫画连翻两页、或者手快点了两下「翻译本页」。每次都是一次 7B 推理，
+    /// 重复发出去不只是慢——两份不同的译文各自写进缓存，读者会在两页上看到
+    /// 同一句被翻成两样。
+    #[test]
+    fn identical_text_in_flight_is_merged() {
+        let (url, hits) = fake_service(
+            r#"{"choices":[{"message":{"content":"[\"你好\"]"}}]}"#,
+            Duration::from_millis(400),
+        );
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init(&conn).unwrap();
+        let db = std::sync::Arc::new(Mutex::new(conn));
+
+        let first_db = std::sync::Arc::clone(&db);
+        let first_cfg = cfg(&url);
+        let first = std::thread::spawn(move || {
+            translate_with_db(&first_db, &first_cfg, &["hello".into()]).unwrap()
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while hits.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "第一条请求没发出去");
+
+        // 同一句同时进来：等第一条的结果，而不是再发一次
+        let second = translate_with_db(&db, &cfg(&url), &["hello".into()]).unwrap();
+        assert_eq!(second.texts, vec!["你好"]);
+        assert_eq!(first.join().unwrap().texts, vec!["你好"]);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "同一句并发未命中发了两次请求"
+        );
+    }
+
+    /// 同一批里重复的句子只发一次：漫画一页里同一声拟声词出现两三次很常见，
+    /// 重复发出去等于白烧一次推理。
+    #[test]
+    fn duplicate_lines_in_one_batch_are_sent_once() {
+        let (url, hits) = fake_service(
+            r#"{"choices":[{"message":{"content":"[\"咚\"]"}}]}"#,
+            Duration::ZERO,
+        );
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init(&conn).unwrap();
+        let db = Mutex::new(conn);
+
+        let out =
+            translate_with_db(&db, &cfg(&url), &["ドン".into(), "ドン".into()]).unwrap();
+        assert_eq!(out.texts, vec!["咚", "咚"], "重复项要跟着第一次的结果走");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "同一批里发了两次");
+    }
+
+    /// 整批写缓存应当在一个事务里完成，且写得进去、读得回来。
+    ///
+    /// 原来逐条 INSERT 各自提交，20 条就是 20 次 fsync；机械盘上这一项能差出几十毫秒。
+    #[test]
+    fn cache_store_writes_a_whole_batch() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init(&conn).unwrap();
+        let c = cfg("http://127.0.0.1:1/v1/chat/completions");
+
+        let pairs: Vec<(String, String)> = (0..30)
+            .map(|i| (format!("原文{i}"), format!("译文{i}")))
+            .collect();
+        assert_eq!(cache_store(&conn, &c, &pairs), 30, "整批都该写进去");
+
+        let texts: Vec<String> = (0..30).map(|i| format!("原文{i}")).collect();
+        let (hits, misses) = cache_lookup(&conn, &c, &texts);
+        assert!(misses.is_empty(), "写进去的应当全部命中");
+        assert_eq!(hits.iter().filter(|h| h.is_some()).count(), 30);
+        assert_eq!(hits[7].as_deref(), Some("译文7"));
     }
 
     #[test]

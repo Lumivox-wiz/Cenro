@@ -53,15 +53,14 @@ pub async fn monet_palette(path: String) -> Result<monet::MonetSwatch> {
 }
 
 /// 扫描是重 IO 任务，放阻塞线程池，避免冻结 UI。
+///
+/// 数据库锁的作用域在 `scanner::scan` 内部：只包住「判读一本」与「写回一本」，
+/// 遍历目录、生成封面都在锁外——扫一个几万文件的书库时，书架照样能翻。
 #[tauri::command]
 pub async fn scan_library(app: AppHandle) -> Result<ScanReport> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::Other("数据库连接不可用".into()))?;
-        let report = scanner::scan(&conn, &state.cover_dir)?;
+        let report = scanner::scan(&state.db, &state.cover_dir)?;
         crate::logging::info(
             "scan",
             format!(
@@ -767,23 +766,43 @@ pub struct CoverReport {
 /// 为什么需要独立命令：封面只在扫描的「新增 / 文件已变化」分支里生成，
 /// 清空 covers 目录后再扫描会走 `Ingest::Skipped` 提前返回，封面永远补不回来。
 /// 这里直接遍历书籍重算，并回写 cover_path / cover_state。
+///
+/// 和扫描一样是重 IO（每本都要解包 + 解码），所以走阻塞线程池；
+/// 数据库锁只在「读书目」与「批量写回」两端各出现一次。
 #[tauri::command]
-pub fn rebuild_covers(state: State<'_, AppState>) -> Result<CoverReport> {
-    let conn = lock_conn(&state)?;
-    rebuild_all(&conn, &state.cover_dir)
+pub async fn rebuild_covers(app: AppHandle) -> Result<CoverReport> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        rebuild_all(&state.db, &state.cover_dir)
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("重建封面的任务失败: {e}")))?
 }
 
 /// 重建核心逻辑（与 Tauri 无关，便于单测）。
-pub fn rebuild_all(conn: &rusqlite::Connection, cover_dir: &Path) -> Result<CoverReport> {
+///
+/// 分三段：锁内读书目 → **锁外逐本生成** → 锁内一个事务批量写回。
+/// 中间那段是最贵的（解包 + 解码），原来整段都在锁里，重建封面期间
+/// 书架、进度、标注全部排队。
+pub fn rebuild_all(
+    db: &std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>,
+    cover_dir: &Path,
+) -> Result<CoverReport> {
     use crate::models::CoverState;
 
-    let books = db::list_books(conn, None, None)?;
+    let books = {
+        let conn = db
+            .lock()
+            .map_err(|_| AppError::Other("数据库连接不可用".into()))?;
+        db::list_books(&conn, None, None)?
+    };
 
     let mut report = CoverReport {
         rebuilt: 0,
         failed: 0,
         placeholder: 0,
     };
+    let mut done = Vec::with_capacity(books.len());
 
     for mut book in books {
         // 先删旧文件，否则 cover::build 的「已存在就直接返回」会命中空壳
@@ -800,8 +819,19 @@ pub fn rebuild_all(conn: &rusqlite::Connection, cover_dir: &Path) -> Result<Cove
 
         book.cover_path = outcome.path;
         book.cover_state = outcome.state;
+        done.push(book);
+    }
 
-        db::upsert_book(conn, &book)?;
+    // 写回合成一个事务：几百条 upsert 各自提交会白等几百次 fsync
+    {
+        let mut conn = db
+            .lock()
+            .map_err(|_| AppError::Other("数据库连接不可用".into()))?;
+        let tx = conn.transaction()?;
+        for book in &done {
+            db::upsert_book(&tx, book)?;
+        }
+        tx.commit()?;
     }
 
     Ok(report)
@@ -880,23 +910,17 @@ pub async fn backup_export(
             None => state.backup_dir.join(backup::backup_file_name()),
         };
 
-        let conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::Other("数据库连接不可用".into()))?;
-        let report = backup::export(
-            &conn,
+        let report = export_backup_with_db(
+            &state.db,
             &state.cover_dir,
             &path,
             include_covers,
             include_private,
-            APP_VERSION,
         )
         .map_err(|e| {
             crate::logging::failure("backup", "导出失败", &e);
             e
         })?;
-        drop(conn);
         crate::logging::info(
             "backup",
             format!(
@@ -918,6 +942,36 @@ pub async fn backup_export(
     })
     .await
     .map_err(|e| AppError::Other(format!("备份任务失败: {e}")))?
+}
+
+/// 本地导出：锁内只取一份 SQLite 快照（毫秒级），读封面、打 ZIP 全在锁外。
+///
+/// 与 WebDAV 上传同一套拆法。原来整趟导出——拷库、逐个 `fs::read` 封面、
+/// 压缩——都攥着那把唯一的连接锁，备份期间书架、进度、标注全部排队。
+fn export_backup_with_db(
+    db: &std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>,
+    cover_dir: &Path,
+    target: &Path,
+    include_covers: bool,
+    include_private: bool,
+) -> Result<ExportReport> {
+    let snapshot = {
+        let conn = db
+            .lock()
+            .map_err(|_| AppError::Other("数据库连接不可用".into()))?;
+        backup::snapshot_to_temp(&conn)?
+    };
+
+    let report = backup::export_from_snapshot(
+        &snapshot,
+        cover_dir,
+        target,
+        include_covers,
+        include_private,
+        APP_VERSION,
+    );
+    let _ = std::fs::remove_file(&snapshot);
+    report
 }
 
 /// 备份前先问一次范围：有隐私书时前端要弹「是否一并备份」。
@@ -2734,6 +2788,7 @@ pub fn ocr_clear(state: State<'_, AppState>, id: String) -> Result<()> {
 mod cover_rebuild_tests {
     use super::*;
     use crate::models::{Book, BookFormat, BookType, CoverState};
+    use std::sync::{Arc, Mutex};
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("reader-test-{name}"));
@@ -2784,10 +2839,10 @@ mod cover_rebuild_tests {
         let covers = root.join("covers");
         std::fs::create_dir_all(&covers).unwrap();
 
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        db::init(&conn).unwrap();
+        let db = Arc::new(Mutex::new(rusqlite::Connection::open_in_memory().unwrap()));
+        db::init(&db.lock().unwrap()).unwrap();
         db::upsert_book(
-            &conn,
+            &db.lock().unwrap(),
             &sample_book("abc", BookFormat::Folder, &book_dir.to_string_lossy()),
         )
         .unwrap();
@@ -2795,7 +2850,7 @@ mod cover_rebuild_tests {
         // 重建前：路径指向的文件不存在
         assert!(!Path::new("/nonexistent/old.jpg").exists());
 
-        let report = rebuild_all(&conn, &covers).unwrap();
+        let report = rebuild_all(&db, &covers).unwrap();
         assert_eq!(report.rebuilt, 1, "应当产出一张封面");
         assert_eq!(report.failed, 0);
 
@@ -2803,11 +2858,60 @@ mod cover_rebuild_tests {
         assert!(out.is_file(), "缩略图应写入 covers 目录");
         assert!(std::fs::metadata(&out).unwrap().len() > 0);
 
-        let book = db::get_book(&conn, "abc").unwrap().unwrap();
+        let book = db::get_book(&db.lock().unwrap(), "abc").unwrap().unwrap();
         assert_eq!(book.cover_state, CoverState::Ready);
         assert_eq!(
             book.cover_path.as_deref(),
             Some(out.to_string_lossy().as_ref())
+        );
+    }
+
+    /// 重建封面时数据库锁必须放开：解包 + 解码是最贵的一段，
+    /// 攥着锁就会把书架、进度、标注一起拖住。
+    #[test]
+    fn rebuild_releases_db_lock_while_decoding() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = temp_dir("rebuild-lock-scope");
+        let book_dir = root.join("album");
+        std::fs::create_dir_all(&book_dir).unwrap();
+        for (i, color) in [[200u8, 30, 30], [30, 200, 30], [30, 30, 200]].iter().enumerate() {
+            let img = image::RgbImage::from_pixel(40, 60, image::Rgb(*color));
+            img.save(book_dir.join(format!("00{i}.png"))).unwrap();
+        }
+
+        let covers = root.join("covers");
+        std::fs::create_dir_all(&covers).unwrap();
+
+        let db = Arc::new(Mutex::new(rusqlite::Connection::open_in_memory().unwrap()));
+        db::init(&db.lock().unwrap()).unwrap();
+        db::upsert_book(
+            &db.lock().unwrap(),
+            &sample_book("lock1", BookFormat::Folder, &book_dir.to_string_lossy()),
+        )
+        .unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let free = Arc::new(AtomicUsize::new(0));
+        let hook_db = Arc::clone(&db);
+        let hook_calls = Arc::clone(&calls);
+        let hook_free = Arc::clone(&free);
+        crate::cover::set_before_generate_hook(move || {
+            hook_calls.fetch_add(1, Ordering::SeqCst);
+            if hook_db.try_lock().is_ok() {
+                hook_free.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let report = rebuild_all(&db, &covers).unwrap();
+        crate::cover::clear_before_generate_hook();
+
+        assert_eq!(report.rebuilt, 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            free.load(Ordering::SeqCst),
+            1,
+            "生成封面时数据库锁没放开，重建期间 UI 会跟着卡住"
         );
     }
 
@@ -2848,19 +2952,19 @@ mod cover_rebuild_tests {
         let covers = root.join("covers");
         std::fs::create_dir_all(&covers).unwrap();
 
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        db::init(&conn).unwrap();
+        let db = Arc::new(Mutex::new(rusqlite::Connection::open_in_memory().unwrap()));
+        db::init(&db.lock().unwrap()).unwrap();
         db::upsert_book(
-            &conn,
+            &db.lock().unwrap(),
             &sample_book("txt1", BookFormat::Txt, &file.to_string_lossy()),
         )
         .unwrap();
 
-        let report = rebuild_all(&conn, &covers).unwrap();
+        let report = rebuild_all(&db, &covers).unwrap();
         assert_eq!(report.placeholder, 1);
         assert_eq!(report.rebuilt, 0);
 
-        let book = db::get_book(&conn, "txt1").unwrap().unwrap();
+        let book = db::get_book(&db.lock().unwrap(), "txt1").unwrap().unwrap();
         assert_eq!(book.cover_state, CoverState::Placeholder);
         // 关键：不能留着指向已删文件的路径，否则前端仍是裂图
         assert!(book.cover_path.is_none());
@@ -3040,5 +3144,61 @@ mod bilingual_export_tests {
             .unwrap();
         assert!(xhtml.contains("xml:lang=\"en\""));
         assert!(!xhtml.contains("xml:lang=\"zh\""));
+    }
+}
+
+#[cfg(test)]
+mod backup_export_lock_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    /// 导出备份时数据库锁必须放开：拷库只要几毫秒，压缩与读封面才是大头。
+    /// 之前整趟导出都在锁里，备份期间书架、进度、标注全部排队。
+    #[test]
+    fn backup_export_releases_db_lock_while_zipping() {
+        let dir =
+            std::env::temp_dir().join(format!("cenro-backup-lock-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let covers = dir.join("covers");
+        std::fs::create_dir_all(&covers).unwrap();
+
+        let conn = db::open(&dir.join("test.db")).unwrap();
+        db::init(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO books (id, type, format, path, size, mtime, title, added_at)
+             VALUES ('b1', 'comic', 'cbz', '/tmp/b1.cbz', 1, 0, '书', 0)",
+            [],
+        )
+        .unwrap();
+        std::fs::write(covers.join("b1.jpg"), b"fake-jpeg").unwrap();
+
+        let db = Arc::new(Mutex::new(conn));
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let free = Arc::new(AtomicUsize::new(0));
+        let hook_db = Arc::clone(&db);
+        let hook_calls = Arc::clone(&calls);
+        let hook_free = Arc::clone(&free);
+        crate::backup::set_before_io_hook(move || {
+            hook_calls.fetch_add(1, Ordering::SeqCst);
+            if hook_db.try_lock().is_ok() {
+                hook_free.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let target = dir.join("out.zip");
+        let report = export_backup_with_db(&db, &covers, &target, true, false).unwrap();
+        crate::backup::clear_before_io_hook();
+
+        assert_eq!(report.books, 1);
+        assert_eq!(report.covers, 1);
+        assert!(target.is_file(), "备份包应当落盘");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            free.load(Ordering::SeqCst),
+            1,
+            "打包期间数据库锁没放开，导出备份会把整个界面拖住"
+        );
     }
 }

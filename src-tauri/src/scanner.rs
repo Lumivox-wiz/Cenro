@@ -1,10 +1,11 @@
 use crate::cover;
 use crate::db;
-use crate::error::Result;
+use crate::error::{AppError, Result};
 use crate::models::{Book, BookFormat, BookType, CoverState, LibraryRoot, ScanFailure, ScanReport};
 use crate::util;
 use rusqlite::Connection;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
 /// 图片文件夹判定：只看同层图片，且数量达到阈值。
@@ -17,8 +18,26 @@ pub(crate) enum Ingest {
     Skipped,
 }
 
-pub fn scan(conn: &Connection, cover_dir: &Path) -> Result<ScanReport> {
-    let roots: Vec<LibraryRoot> = db::list_roots(conn)?;
+fn lock<'a>(db: &'a Mutex<Connection>) -> Result<std::sync::MutexGuard<'a, Connection>> {
+    db.lock()
+        .map_err(|_| AppError::Other("数据库连接不可用".into()))
+}
+
+/// 扫描书库。
+///
+/// **数据库锁只包住几条很短的语句**：列根目录、判一本书要不要重建、写回一条记录。
+/// 遍历目录、解包封面、解码图片全在锁外。
+///
+/// 为什么必须这样：原先整趟扫描（大库可能几分钟）都攥着那把唯一的连接锁，期间书架、
+/// 进度保存、标注、翻页全部排队，用户看到的就是「扫一下就整应用卡死」。锁是全局单连接，
+/// 持有时长的量级就是全应用的无响应时长。
+///
+/// 代价是每本书多两次加解锁。无竞争的 Mutex 是几十纳秒，比多等一帧解码便宜得多。
+pub fn scan(db: &Arc<Mutex<Connection>>, cover_dir: &Path) -> Result<ScanReport> {
+    let roots: Vec<LibraryRoot> = {
+        let conn = lock(db)?;
+        db::list_roots(&conn)?
+    };
     let mut report = ScanReport::default();
     let start = Instant::now();
 
@@ -29,14 +48,9 @@ pub fn scan(conn: &Connection, cover_dir: &Path) -> Result<ScanReport> {
         if root_path.is_file() {
             if let Some((book_type, format)) = classify(root_path) {
                 report.scanned += 1;
-                match ingest(conn, cover_dir, root_path, book_type, format) {
-                    Ok(Ingest::Added) => report.added += 1,
-                    Ok(Ingest::Updated) => report.updated += 1,
-                    Ok(Ingest::Skipped) => report.skipped += 1,
-                    Err(e) => record_failure(&mut report, root_path, e),
-                }
+                take(db, cover_dir, root_path, book_type, format, &mut report);
             }
-            if let Ok(n) = db::remove_missing_under(conn, &root.path) {
+            if let Ok(n) = remove_missing(db, &root.path) {
                 report.removed += n;
             }
             continue;
@@ -74,12 +88,7 @@ pub fn scan(conn: &Connection, cover_dir: &Path) -> Result<ScanReport> {
                 if let Some(count) = count_direct_images(path) {
                     if count >= MIN_IMAGES_FOR_FOLDER {
                         report.scanned += 1;
-                        match ingest(conn, cover_dir, path, BookType::Comic, BookFormat::Folder) {
-                            Ok(Ingest::Added) => report.added += 1,
-                            Ok(Ingest::Updated) => report.updated += 1,
-                            Ok(Ingest::Skipped) => report.skipped += 1,
-                            Err(e) => record_failure(&mut report, path, e),
-                        }
+                        take(db, cover_dir, path, BookType::Comic, BookFormat::Folder, &mut report);
                         walker.skip_current_dir();
                     }
                 }
@@ -95,16 +104,11 @@ pub fn scan(conn: &Connection, cover_dir: &Path) -> Result<ScanReport> {
             };
 
             report.scanned += 1;
-            match ingest(conn, cover_dir, path, book_type, format) {
-                Ok(Ingest::Added) => report.added += 1,
-                Ok(Ingest::Updated) => report.updated += 1,
-                Ok(Ingest::Skipped) => report.skipped += 1,
-                Err(e) => record_failure(&mut report, path, e),
-            }
+            take(db, cover_dir, path, book_type, format, &mut report);
         }
 
         // 磁盘上已删除的条目从书架移除
-        if let Ok(n) = db::remove_missing_under(conn, &root.path) {
+        if let Ok(n) = remove_missing(db, &root.path) {
             report.removed += n;
         }
     }
@@ -112,6 +116,59 @@ pub fn scan(conn: &Connection, cover_dir: &Path) -> Result<ScanReport> {
     report.elapsed_ms = start.elapsed().as_millis() as u64;
     Ok(report)
 }
+
+/// 收一个候选项：**锁内判读 → 锁外生成封面 → 锁内写回**。
+///
+/// 封面生成是整趟扫描里最贵的一步（ZIP 解包 + 图片解码，单本几十到几百毫秒），
+/// 必须落在两次加锁之间。失败按「这条记一次失败」处理，不中断整趟扫描——
+/// 一个坏压缩包不该让整个书库扫不完。
+fn take(
+    db: &Arc<Mutex<Connection>>,
+    cover_dir: &Path,
+    path: &Path,
+    book_type: BookType,
+    format: BookFormat,
+    report: &mut ScanReport,
+) {
+    let planned = match lock(db) {
+        Ok(conn) => plan_ingest(&conn, cover_dir, path, book_type, format),
+        Err(e) => Err(e),
+    };
+    let (mut book, added, stale) = match planned {
+        Ok(Plan::Skip) => {
+            report.skipped += 1;
+            return;
+        }
+        Ok(Plan::Write { book, added, stale }) => (book, added, stale),
+        Err(e) => {
+            record_failure(report, path, e);
+            return;
+        }
+    };
+
+    fill_cover(&mut book, cover_dir, stale);
+
+    let written = match lock(db) {
+        Ok(conn) => db::upsert_book(&conn, &book),
+        Err(e) => Err(e),
+    };
+    match written {
+        Ok(()) => {
+            if added {
+                report.added += 1;
+            } else {
+                report.updated += 1;
+            }
+        }
+        Err(e) => record_failure(report, path, e),
+    }
+}
+
+fn remove_missing(db: &Arc<Mutex<Connection>>, root: &str) -> Result<u32> {
+    let conn = lock(db)?;
+    db::remove_missing_under(&conn, root)
+}
+
 
 pub(crate) fn classify(path: &Path) -> Option<(BookType, BookFormat)> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
@@ -218,10 +275,26 @@ fn count_direct_images(dir: &Path) -> Option<usize> {
     Some(count)
 }
 
+/// 判读结果：要不要动这本书。
+enum Plan {
+    /// 大小、mtime、分类都没变，封面也在：什么都不做
+    Skip,
+    /// 待写库。封面还没生成——那一步必须在锁外做
+    Write {
+        book: Book,
+        added: bool,
+        /// 文件已变化时旧封面要先删掉，否则 `cover::build` 会命中旧图直接返回
+        stale: Option<PathBuf>,
+    },
+}
+
 /// 收下一本书：复制/登记记录、抽封面、写库。
 ///
 /// `pub(crate)`：文件关联（双击打开）也走这条路径，免得「导入」与「双击打开」
 /// 两套代码对同一份文件给出不同的标题、封面与状态。
+///
+/// 这条路是单本书（应用启动时导入一个文件），调用方本来就握着锁，所以不拆。
+/// 整库扫描走 `scan` → `take`，那里才需要把封面生成挪到锁外。
 pub(crate) fn ingest(
     conn: &Connection,
     cover_dir: &Path,
@@ -229,6 +302,32 @@ pub(crate) fn ingest(
     book_type: BookType,
     format: BookFormat,
 ) -> Result<Ingest> {
+    match plan_ingest(conn, cover_dir, path, book_type, format)? {
+        Plan::Skip => Ok(Ingest::Skipped),
+        Plan::Write {
+            mut book,
+            added,
+            stale,
+        } => {
+            fill_cover(&mut book, cover_dir, stale);
+            db::upsert_book(conn, &book)?;
+            Ok(if added {
+                Ingest::Added
+            } else {
+                Ingest::Updated
+            })
+        }
+    }
+}
+
+/// 只做「读库 + 算出一条待写的记录」，**不碰封面、不写库**。
+fn plan_ingest(
+    conn: &Connection,
+    cover_dir: &Path,
+    path: &Path,
+    book_type: BookType,
+    format: BookFormat,
+) -> Result<Plan> {
     let meta = std::fs::metadata(path)?;
     let size = meta.len() as i64;
     let mtime = meta
@@ -255,7 +354,7 @@ pub(crate) fn ingest(
          * covers/ 目录，标记本身虽然不会被 upsert 覆盖，封面却已经泄露了。
          */
         if existing.as_ref().map(|b| b.private).unwrap_or(false) {
-            return Ok(Ingest::Skipped);
+            return Ok(Plan::Skip);
         }
 
         let unchanged = old_size == size && old_mtime == mtime;
@@ -280,7 +379,7 @@ pub(crate) fn ingest(
                 .unwrap_or(false);
 
             if same_kind && !cover_missing {
-                return Ok(Ingest::Skipped);
+                return Ok(Plan::Skip);
             }
         }
 
@@ -296,22 +395,32 @@ pub(crate) fn ingest(
         }
         book.book_type = book_type;
         book.format = format;
-        // 文件已变化：旧缓存必须失效，否则书架会一直显示上一版封面
-        let stale = cover_dir.join(format!("{existing_id}.jpg"));
-        let _ = std::fs::remove_file(stale);
-        let cov = cover::generate(&existing_id, format, path, cover_dir);
-        book.cover_path = cov.path;
-        book.cover_state = cov.state;
-        db::upsert_book(conn, &book)?;
-        return Ok(Ingest::Updated);
+        return Ok(Plan::Write {
+            book,
+            added: false,
+            stale: Some(PathBuf::from(format!("{existing_id}.jpg"))),
+        });
     }
 
-    let cov = cover::generate(&id, format, path, cover_dir);
-    let mut book = new_book(&id, path, book_type, format, size, mtime, title);
+    let book = new_book(&id, path, book_type, format, size, mtime, title);
+    Ok(Plan::Write {
+        book,
+        added: true,
+        stale: None,
+    })
+}
+
+/// 生成封面并回填 `cover_path` / `cover_state`。
+///
+/// 纯文件 IO（解包 + 解码 + 缩略），**调用它的地方不能握着数据库锁**。
+fn fill_cover(book: &mut Book, cover_dir: &Path, stale: Option<PathBuf>) {
+    // 文件已变化：旧缓存必须失效，否则书架会一直显示上一版封面
+    if let Some(stale) = stale {
+        let _ = std::fs::remove_file(cover_dir.join(stale));
+    }
+    let cov = cover::generate(&book.id, book.format, Path::new(&book.path), cover_dir);
     book.cover_path = cov.path;
     book.cover_state = cov.state;
-    db::upsert_book(conn, &book)?;
-    Ok(Ingest::Added)
 }
 
 fn new_book(
@@ -364,6 +473,14 @@ mod tests {
     use super::*;
     use rusqlite::Connection;
 
+    /// 内存库 + 全局锁：与生产路径一样走 `Arc<Mutex<Connection>>`，
+    /// 否则测不到「封面生成期间锁已放开」这件事。
+    fn mem_db() -> Arc<Mutex<Connection>> {
+        let db = Arc::new(Mutex::new(Connection::open_in_memory().unwrap()));
+        db::init(&db.lock().unwrap()).unwrap();
+        db
+    }
+
     fn temp_root(name: &str) -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!("reader-test-{name}"));
         let _ = std::fs::remove_dir_all(&p);
@@ -391,8 +508,9 @@ mod tests {
         let conn = db::open(&db_path).unwrap();
         db::init(&conn).unwrap();
         db::add_root(&conn, &dir).unwrap();
+        let db = Arc::new(Mutex::new(conn));
         let covers = std::env::temp_dir().join("reader-scan-dump-covers");
-        let report = scan(&conn, &covers).unwrap();
+        let report = scan(&db, &covers).unwrap();
         println!(
             "scanned={} added={} skipped={} failed={}",
             report.scanned, report.added, report.skipped, report.failed
@@ -440,33 +558,32 @@ mod tests {
         write_cbz(&root.join("秘密.cbz"));
 
         let covers = temp_root("scan-private-covers");
-        let conn = Connection::open_in_memory().unwrap();
-        db::init(&conn).unwrap();
-        db::add_root(&conn, root.to_str().unwrap()).unwrap();
-        scan(&conn, &covers).unwrap();
+        let db = mem_db();
+        db::add_root(&db.lock().unwrap(), root.to_str().unwrap()).unwrap();
+        scan(&db, &covers).unwrap();
 
-        let book = db::list_books(&conn, None, None).unwrap().remove(0);
-        db::set_private(&conn, &book.id, true).unwrap();
+        let book = db::list_books(&db.lock().unwrap(), None, None).unwrap().remove(0);
+        db::set_private(&db.lock().unwrap(), &book.id, true).unwrap();
 
         // 模拟隐私书封面已挪走，此时若扫描器不当心就会重建它
         let public_cover = covers.join(format!("{}.jpg", book.id));
         std::fs::remove_file(&public_cover).unwrap();
 
-        let report = scan(&conn, &covers).unwrap();
+        let report = scan(&db, &covers).unwrap();
         assert_eq!(report.skipped, 1, "隐私书应被跳过");
         assert_eq!(report.updated, 0);
 
-        let after = db::get_book(&conn, &book.id).unwrap().unwrap();
+        let after = db::get_book(&db.lock().unwrap(), &book.id).unwrap().unwrap();
         assert!(after.private, "重扫不能把书搬回公开书架");
         assert!(
             !public_cover.exists(),
             "公开封面目录里不能再出现隐私书的缩略图"
         );
         assert!(
-            db::list_books(&conn, None, None).unwrap().is_empty(),
+            db::list_books(&db.lock().unwrap(), None, None).unwrap().is_empty(),
             "公开书架列表必须看不到它"
         );
-        assert_eq!(db::list_private(&conn, None).unwrap().len(), 1);
+        assert_eq!(db::list_private(&db.lock().unwrap(), None).unwrap().len(), 1);
     }
 
     #[test]
@@ -488,15 +605,14 @@ mod tests {
         write_png(&small.join("2.png"), [0, 0, 0]);
 
         let covers = temp_root("scan-covers");
-        let conn = Connection::open_in_memory().unwrap();
-        db::init(&conn).unwrap();
-        db::add_root(&conn, root.to_str().unwrap()).unwrap();
+        let db = mem_db();
+        db::add_root(&db.lock().unwrap(), root.to_str().unwrap()).unwrap();
 
-        let report = scan(&conn, &covers).unwrap();
+        let report = scan(&db, &covers).unwrap();
         assert_eq!(report.added, 3, "txt + cbz + 图集 = 3");
         assert_eq!(report.failed, 0);
 
-        let books = db::list_books(&conn, None, None).unwrap();
+        let books = db::list_books(&db.lock().unwrap(), None, None).unwrap();
         assert_eq!(books.len(), 3);
 
         let txt = books.iter().find(|b| b.format == BookFormat::Txt).unwrap();
@@ -519,15 +635,60 @@ mod tests {
         std::fs::write(root.join("a.txt"), "hello").unwrap();
         let covers = temp_root("incremental-covers");
 
-        let conn = Connection::open_in_memory().unwrap();
-        db::init(&conn).unwrap();
-        db::add_root(&conn, root.to_str().unwrap()).unwrap();
+        let db = mem_db();
+        db::add_root(&db.lock().unwrap(), root.to_str().unwrap()).unwrap();
 
-        let first = scan(&conn, &covers).unwrap();
+        let first = scan(&db, &covers).unwrap();
         assert_eq!(first.added, 1);
 
-        let second = scan(&conn, &covers).unwrap();
+        let second = scan(&db, &covers).unwrap();
         assert_eq!(second.added, 0);
         assert_eq!(second.skipped, 1);
+    }
+
+    /// 生成封面期间数据库锁必须是放开的。
+    ///
+    /// 这是「扫库时整应用无响应」的根因守护：封面生成要解包 + 解码，
+    /// 单本几十到几百毫秒，一本一本串起来就是几十秒。钩子跑在扫描线程里，
+    /// 此时 `try_lock` 要是拿不到，说明锁还攥在扫描手里。
+    #[test]
+    fn scan_releases_db_lock_while_building_cover() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = temp_root("scan-lock-scope");
+        write_cbz(&root.join("a.cbz"));
+        write_cbz(&root.join("b.cbz"));
+        write_cbz(&root.join("c.cbz"));
+
+        let covers = temp_root("scan-lock-scope-covers");
+        let db = mem_db();
+        db::add_root(&db.lock().unwrap(), root.to_str().unwrap()).unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let free = Arc::new(AtomicUsize::new(0));
+        let hook_db = Arc::clone(&db);
+        let hook_calls = Arc::clone(&calls);
+        let hook_free = Arc::clone(&free);
+        crate::cover::set_before_generate_hook(move || {
+            hook_calls.fetch_add(1, Ordering::SeqCst);
+            if hook_db.try_lock().is_ok() {
+                hook_free.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let report = scan(&db, &covers).unwrap();
+        crate::cover::clear_before_generate_hook();
+
+        assert_eq!(report.added, 3);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "每本都该走到生成封面这一步"
+        );
+        assert_eq!(
+            free.load(Ordering::SeqCst),
+            3,
+            "生成封面时数据库锁没放开，UI 会跟着一起卡"
+        );
     }
 }

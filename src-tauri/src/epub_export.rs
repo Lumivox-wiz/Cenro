@@ -20,7 +20,7 @@ use crate::error::{AppError, Result};
 use roxmltree::{Document, Node};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
@@ -559,7 +559,7 @@ pub fn export_bilingual(
         let name = entry.name()?.to_string();
         let method = entry.compression();
         let declared = entry.size();
-        let mut buf = crate::util::read_entry_limited(&mut entry, declared, &name)?;
+        let buf = crate::util::read_entry_limited(&mut entry, declared, &name)?;
         entries.push((name, method, buf));
     }
     drop(src);
@@ -621,7 +621,7 @@ pub fn export_bilingual(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::io::Write;
+    use std::io::{Read, Write};
 
     /// 三章小样：第二章有嵌套列表、第三章有自闭合段落，用来钉住块定位规则。
     pub(crate) fn build_epub(path: &Path) {
