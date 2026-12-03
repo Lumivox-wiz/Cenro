@@ -790,6 +790,9 @@ pub fn rebuild_all(
 ) -> Result<CoverReport> {
     use crate::models::CoverState;
 
+    // 与「扫描书库」互斥：两边都会写 covers/ 下同一批 jpg
+    let _maintenance = scanner::maintenance_lock();
+
     let books = {
         let conn = db
             .lock()

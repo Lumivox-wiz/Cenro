@@ -23,6 +23,22 @@ fn lock<'a>(db: &'a Mutex<Connection>) -> Result<std::sync::MutexGuard<'a, Conne
         .map_err(|_| AppError::Other("数据库连接不可用".into()))
 }
 
+/// 书库维护（全量扫描 / 重建封面）互斥。
+///
+/// 这两件事都会往 `covers/` 里写同一批 jpg。原实现靠「整趟持数据库锁」天然串行，
+/// 现在封面生成挪到了锁外，必须把这条互斥单独补回来：否则两趟维护同时跑，
+/// 同一本书的封面可能被两条链路同时写，读到的就是半张图（而且是持久化的坏图）。
+///
+/// 加锁顺序只有「先维护锁、后数据库锁」一个方向，不会与任何命令形成环。
+static MAINTENANCE: Mutex<()> = Mutex::new(());
+
+pub(crate) fn maintenance_lock() -> std::sync::MutexGuard<'static, ()> {
+    match MAINTENANCE.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    }
+}
+
 /// 扫描书库。
 ///
 /// **数据库锁只包住几条很短的语句**：列根目录、判一本书要不要重建、写回一条记录。
@@ -34,6 +50,8 @@ fn lock<'a>(db: &'a Mutex<Connection>) -> Result<std::sync::MutexGuard<'a, Conne
 ///
 /// 代价是每本书多两次加解锁。无竞争的 Mutex 是几十纳秒，比多等一帧解码便宜得多。
 pub fn scan(db: &Arc<Mutex<Connection>>, cover_dir: &Path) -> Result<ScanReport> {
+    // 与「重建封面」互斥：两趟维护同时跑会把同一张 jpg 写坏
+    let _maintenance = maintenance_lock();
     let roots: Vec<LibraryRoot> = {
         let conn = lock(db)?;
         db::list_roots(&conn)?
