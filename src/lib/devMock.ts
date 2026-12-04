@@ -405,7 +405,7 @@ export function installDevMock(): void {
     privacy_status: () => ({ enabled: false, unlocked: true, lock_after_minutes: 0, private_books: 0 }),
     cache_report: () => ({ comic: 128 * 1024 * 1024, epub: 64 * 1024 * 1024, covers: 9 * 1024 * 1024 }),
     backup_config: () => ({
-      webdav: { url: "", username: "", password: "", dir: "cenro", keep: 5 },
+      webdav: { url: "", username: "", password: "", has_password: false, dir: "cenro", keep: 5 },
       include_covers: true,
       last_local_at: null,
       last_webdav_at: null,

@@ -424,6 +424,7 @@ pub fn run() {
             commands::clear_cache,
             commands::backup_config,
             commands::save_backup_config,
+            commands::clear_webdav_password,
             commands::backup_scope,
             commands::backup_export,
             commands::backup_list_local,

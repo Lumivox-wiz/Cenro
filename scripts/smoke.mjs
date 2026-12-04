@@ -340,6 +340,32 @@ const SCRIPT = String.raw`(async () => {
     await sleep(300);
   }
   check("设置八页", rendered === labels.length, rendered + "/" + labels.length);
+
+  // ---- WebDAV 表单：明文地址要警告，密码框不能回显已存密码 ----
+  [...document.querySelectorAll(".settings-item")]
+    .find((i) => (i.textContent || "").includes("备份"))
+    ?.click();
+  await sleep(700);
+  const davUrl = document.querySelector("#dav-url");
+  check("备份页 WebDAV 表单", !!davUrl);
+  if (davUrl) {
+    const setInput = (el, v) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+      setter.call(el, v);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    setInput(davUrl, "http://dav.example.com/dav");
+    await sleep(400);
+    const warn = document.querySelector(".backup-warn");
+    check(
+      "WebDAV 明文地址警告",
+      !!warn && (warn.textContent || "").includes("https://"),
+      (warn?.textContent ?? "").slice(0, 20),
+    );
+    setInput(davUrl, "https://dav.example.com/dav");
+    await sleep(400);
+    check("WebDAV HTTPS 不再警告", !document.querySelector(".backup-warn"));
+  }
   document.querySelector('button[aria-label="关闭设置"]')?.click();
 
   return out;

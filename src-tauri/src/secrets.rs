@@ -19,7 +19,8 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{AppError, Result};
 
-const FILE: &str = "translate_key.bin";
+/// 翻译服务的 Key 沿用 1.0.x 的文件名，换存储层时不能让老用户的 Key 失效。
+const TRANSLATE_FILE: &str = "translate_key.bin";
 
 /// 当前平台实际用哪种方式存。给设置页显示用——用户有权知道自己的 Key 躺在哪。
 pub fn backend() -> &'static str {
@@ -30,28 +31,50 @@ pub fn backend() -> &'static str {
     }
 }
 
-fn path_of(data_dir: &Path) -> PathBuf {
-    data_dir.join(FILE)
+/*
+ * 一个具名槽位一个文件。名字只允许 ASCII 字母、数字、下划线与连字符：
+ * 它最终会拼进文件名，放开的话 `../` 之类就能写到目录外面去。
+ */
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// 存 Key。传空字符串等同清除——设置页「留空保存」不该留下一个空密文。
-pub fn set(data_dir: &Path, secret: &str) -> Result<()> {
+fn path_of(data_dir: &Path, name: &str) -> PathBuf {
+    if name == "translate_key" {
+        data_dir.join(TRANSLATE_FILE)
+    } else {
+        data_dir.join(format!("secret-{name}.bin"))
+    }
+}
+
+/// 存一个具名凭据。传空字符串等同清除——「留空保存」不该留下一个空密文。
+pub fn set_named(data_dir: &Path, name: &str, secret: &str) -> Result<()> {
+    if !valid_name(name) {
+        return Err(AppError::Other("凭据名不合法".into()));
+    }
     let secret = secret.trim();
     if secret.is_empty() {
-        return clear(data_dir);
+        return clear_named(data_dir, name);
     }
     let blob = encrypt(secret.as_bytes())?;
     std::fs::create_dir_all(data_dir)?;
-    let path = path_of(data_dir);
+    let path = path_of(data_dir, name);
     std::fs::write(&path, &blob)?;
     restrict(&path)?;
     Ok(())
 }
 
-/// 读 Key。解不开就当作没有——数据目录从 Windows 拷到 Android 时会走到这里，
+/// 读一个具名凭据。解不开就当作没有——数据目录从 Windows 拷到 Android 时会走到这里，
 /// 这时候正确的行为是「请重新填一次」，不是启动报错。
-pub fn get(data_dir: &Path) -> Option<String> {
-    let blob = std::fs::read(path_of(data_dir)).ok()?;
+pub fn get_named(data_dir: &Path, name: &str) -> Option<String> {
+    if !valid_name(name) {
+        return None;
+    }
+    let blob = std::fs::read(path_of(data_dir, name)).ok()?;
     let raw = decrypt(&blob).ok()?;
     let text = String::from_utf8(raw).ok()?;
     let text = text.trim().to_string();
@@ -62,17 +85,37 @@ pub fn get(data_dir: &Path) -> Option<String> {
     }
 }
 
-pub fn configured(data_dir: &Path) -> bool {
-    get(data_dir).is_some()
+pub fn configured_named(data_dir: &Path, name: &str) -> bool {
+    get_named(data_dir, name).is_some()
 }
 
-/// 删掉 Key。文件本来就不存在也算成功——幂等。
-pub fn clear(data_dir: &Path) -> Result<()> {
-    match std::fs::remove_file(path_of(data_dir)) {
+/// 删掉一个具名凭据。文件本来就不存在也算成功——幂等。
+pub fn clear_named(data_dir: &Path, name: &str) -> Result<()> {
+    if !valid_name(name) {
+        return Err(AppError::Other("凭据名不合法".into()));
+    }
+    match std::fs::remove_file(path_of(data_dir, name)) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(AppError::Io(e)),
     }
+}
+
+/// 翻译 Key 的旧接口，转调具名槽位，调用方不用全改。
+pub fn set(data_dir: &Path, secret: &str) -> Result<()> {
+    set_named(data_dir, "translate_key", secret)
+}
+
+pub fn get(data_dir: &Path) -> Option<String> {
+    get_named(data_dir, "translate_key")
+}
+
+pub fn configured(data_dir: &Path) -> bool {
+    configured_named(data_dir, "translate_key")
+}
+
+pub fn clear(data_dir: &Path) -> Result<()> {
+    clear_named(data_dir, "translate_key")
 }
 
 fn restrict(path: &Path) -> Result<()> {
@@ -251,9 +294,33 @@ mod tests {
     #[test]
     fn garbage_file_is_not_a_key() {
         let d = dir("garbage");
-        std::fs::write(d.join(FILE), b"\x00\x01\x02not-a-blob").unwrap();
+        std::fs::write(d.join(TRANSLATE_FILE), b"\x00\x01\x02not-a-blob").unwrap();
         // 解不开就当没配过，不 panic、不报错
         assert!(get(&d).is_none());
+    }
+
+    /// 两个槽位不能互相覆盖：翻译 Key 与 WebDAV 密码各存各的。
+    #[test]
+    fn named_secrets_are_isolated() {
+        let d = dir("named");
+        set_named(&d, "webdav", "wd-pass").unwrap();
+        set(&d, "sk-translate").unwrap();
+
+        assert_eq!(get_named(&d, "webdav").as_deref(), Some("wd-pass"));
+        assert_eq!(get(&d).as_deref(), Some("sk-translate"));
+
+        clear_named(&d, "webdav").unwrap();
+        assert!(get_named(&d, "webdav").is_none());
+        assert_eq!(get(&d).as_deref(), Some("sk-translate"), "清一个不该动另一个");
+    }
+
+    /// 名字会拼进文件名，路径穿越必须被拒绝。
+    #[test]
+    fn bad_secret_name_is_rejected() {
+        let d = dir("bad-name");
+        assert!(set_named(&d, "../evil", "x").is_err());
+        assert!(get_named(&d, "../evil").is_none());
+        assert!(set_named(&d, "", "x").is_err());
     }
 
     #[cfg(windows)]
@@ -261,7 +328,7 @@ mod tests {
     fn windows_ciphertext_is_not_plaintext() {
         let d = dir("dpapi");
         set(&d, "sk-plain-visible?").unwrap();
-        let raw = std::fs::read(d.join(FILE)).unwrap();
+        let raw = std::fs::read(d.join(TRANSLATE_FILE)).unwrap();
         assert!(
             !raw.windows(4).any(|w| w == b"sk-p"),
             "密文里不该出现明文片段"
