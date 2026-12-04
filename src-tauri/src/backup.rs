@@ -171,15 +171,37 @@ pub fn export_from_snapshot(
         let snapshot = Connection::open(tmp_db)?;
         if !include_private {
             /*
-             * 先删标注再删书：快照是**新开的连接**，`foreign_keys` 默认关闭，
-             * ON DELETE CASCADE 不会生效。只删 books 会把私密书的书签、备注留在包里——
-             * 备注往往是用户自己打的原文，泄露的严重程度不比书本身低。
+             * 快照是**新开的连接**，`foreign_keys` 默认关闭，ON DELETE CASCADE 不生效。
+             * 所以不能只删 books：标注、OCR 页全文、翻译任务的原文与译文、标签关联
+             * 都会原样留在包里——这些往往比书名更私密。
+             *
+             * 顺序：先拿隐私书 id 与任务 id，再删子表，最后删 books。
+             * 两边都在同一个临时库上做，原始库一个字节都不动。
              */
-            snapshot.execute(
-                "DELETE FROM annotations WHERE book_id IN (SELECT id FROM books WHERE private = 1)",
-                [],
-            )?;
-            snapshot.execute("DELETE FROM books WHERE private = 1", [])?;
+            let private_books: Vec<String> = {
+                let mut stmt = snapshot.prepare("SELECT id FROM books WHERE private = 1")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            for id in &private_books {
+                snapshot.execute("DELETE FROM annotations WHERE book_id = ?1", [id])?;
+                snapshot.execute("DELETE FROM ocr_pages WHERE book_id = ?1", [id])?;
+                snapshot.execute("DELETE FROM ocr_jobs WHERE book_id = ?1", [id])?;
+                snapshot.execute("DELETE FROM book_tags WHERE book_id = ?1", [id])?;
+
+                // 批次要先于任务删：快照库没有级联，留下来就是整段原文 + 译文
+                let jobs: Vec<String> = {
+                    let mut stmt =
+                        snapshot.prepare("SELECT id FROM translation_jobs WHERE book_id = ?1")?;
+                    let rows = stmt.query_map([id], |r| r.get::<_, String>(0))?;
+                    rows.collect::<std::result::Result<Vec<_>, _>>()?
+                };
+                for job in &jobs {
+                    snapshot.execute("DELETE FROM translation_job_batches WHERE job_id = ?1", [job])?;
+                }
+                snapshot.execute("DELETE FROM translation_jobs WHERE book_id = ?1", [id])?;
+                snapshot.execute("DELETE FROM books WHERE id = ?1", [id])?;
+            }
         }
 
         let books = snapshot.query_row("SELECT COUNT(*) FROM books", [], |r| r.get(0))?;
@@ -345,6 +367,39 @@ fn write_zip(target: &Path, tmp_db: &Path, covers: &[PathBuf], manifest: &Manife
 
 // ---------------- 恢复 ----------------
 
+/* ---------------- 测试交错点：恢复回滚 ---------------- */
+
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_AFTER_DB_RESTORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_fail_after_db_restore(v: bool) {
+    FAIL_AFTER_DB_RESTORE.with(|c| c.set(v));
+}
+
+fn check_after_db_restore() -> Result<()> {
+    #[cfg(test)]
+    if FAIL_AFTER_DB_RESTORE.with(|c| c.get()) {
+        return Err(AppError::Other("模拟封面写回失败".into()));
+    }
+    Ok(())
+}
+
+fn temp_stage(prefix: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()))
+}
+
+/// 用备份包覆盖当前书库。只动数据库与封面缩略图，磁盘上的书籍文件不碰。
+///
+/// **暂存式**：先在临时目录解出库与封面并全部校验，通过后才替换正式数据。
+/// 替换阶段任何一步失败，都会把原来的库和封面目录一起还原——
+/// 之前是「先覆盖库、再清封面目录」，封面写失败时用户拿到的是半个库、
+/// 旧封面还被清空了，比恢复失败本身更糟。
 /// 用备份包覆盖当前书库。只动数据库与封面缩略图，磁盘上的书籍文件不碰。
 pub fn restore(conn: &mut Connection, cover_dir: &Path, archive: &Path) -> Result<RestoreReport> {
     if !archive.exists() {
@@ -376,35 +431,94 @@ pub fn restore(conn: &mut Connection, cover_dir: &Path, archive: &Path) -> Resul
         )));
     }
 
-    // 1. 库文件解到临时目录
-    let tmp_db = temp_path("cenro-restore", "db");
-    let _ = std::fs::remove_file(&tmp_db);
+    let stage = temp_stage("cenro-restore");
+    std::fs::create_dir_all(&stage)?;
+    let staged_db = stage.join(DB_ENTRY);
+    let staged_covers = stage.join("covers");
+
+    // 1. 全部解到临时目录：这一步失败不会碰正式数据
     {
         let mut entry = zip
             .by_name(DB_ENTRY)
             .map_err(|_| AppError::Other("备份包里没有数据库文件".into()))?;
-        let mut out = std::fs::File::create(&tmp_db)?;
+        let mut out = std::fs::File::create(&staged_db)?;
         std::io::copy(&mut entry, &mut out)?;
     }
+    let staged_cover_count = extract_covers(&mut zip, &staged_covers)?;
 
-    // 2. 逐个快照写回当前连接
-    conn.restore("main", &tmp_db, None::<fn(rusqlite::backup::Progress)>)?;
-    let _ = std::fs::remove_file(&tmp_db);
+    // 2. 完整性校验：SQLite 坏页、manifest 与库/封面数量不符都在替换前拦下
+    {
+        let check = Connection::open(&staged_db)?;
+        let integrity: String = check
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap_or_else(|_| "无法读取".into());
+        if integrity != "ok" {
+            return Err(AppError::Other(format!(
+                "备份包里的数据库已损坏：{integrity}"
+            )));
+        }
+        let books: i64 = check.query_row("SELECT COUNT(*) FROM books", [], |r| r.get(0))?;
+        if books != manifest.books {
+            return Err(AppError::Other(format!(
+                "备份包内容不符：清单写了 {} 本，库里是 {} 本",
+                manifest.books, books
+            )));
+        }
+        if staged_cover_count != manifest.covers as usize {
+            return Err(AppError::Other(format!(
+                "备份包内容不符：清单写了 {} 张封面，实际是 {} 张",
+                manifest.covers, staged_cover_count
+            )));
+        }
+    }
 
-    // 3. 老备份可能来自更早的版本，补列 / 放开 CHECK 一并跑一遍
-    db::init(conn)?;
+    // 3. 留一份原库快照，供替换阶段失败时回滚
+    let original_db = stage.join("original.db");
+    conn.backup("main", &original_db, None::<fn(rusqlite::backup::Progress)>)?;
 
-    // 4. 封面：先清空再解，避免旧封面和新记录张冠李戴
-    let covers = extract_covers(&mut zip, cover_dir)?;
-    remap_covers(conn, cover_dir)?;
+    let original_covers = stage.join("original-covers");
+    let had_covers = cover_dir.exists();
+    if had_covers {
+        std::fs::rename(cover_dir, &original_covers)?;
+    }
+    if let Some(parent) = cover_dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
 
-    Ok(RestoreReport {
+    let swap = (|| -> Result<usize> {
+        std::fs::rename(&staged_covers, cover_dir)?;
+        conn.restore("main", &staged_db, None::<fn(rusqlite::backup::Progress)>)?;
+        // 老备份可能来自更早的版本，补列 / 放开 CHECK 一并跑一遍
+        db::init(conn)?;
+        check_after_db_restore()?;
+        // 备份里的封面路径是别的机器的绝对路径，换设备后必须重指
+        remap_covers(conn, cover_dir)?;
+        Ok(staged_cover_count)
+    })();
+
+    let covers = match swap {
+        Ok(n) => n,
+        Err(e) => {
+            // 封面目录先还原，再把库还原。两步都尽力，错误仍是原始错误。
+            let _ = std::fs::remove_dir_all(cover_dir);
+            if had_covers {
+                let _ = std::fs::rename(&original_covers, cover_dir);
+            }
+            let _ = conn.restore("main", &original_db, None::<fn(rusqlite::backup::Progress)>);
+            let _ = std::fs::remove_dir_all(&stage);
+            return Err(e);
+        }
+    };
+
+    let report = RestoreReport {
         from: archive.to_string_lossy().into_owned(),
         books: db::count_books(conn)?,
         covers,
         private_books: db::count_private(conn)?,
         created_at: manifest.created_at,
-    })
+    };
+    let _ = std::fs::remove_dir_all(&stage);
+    Ok(report)
 }
 
 fn extract_covers(zip: &mut zip::ZipArchive<std::fs::File>, cover_dir: &Path) -> Result<usize> {
@@ -417,12 +531,11 @@ fn extract_covers(zip: &mut zip::ZipArchive<std::fs::File>, cover_dir: &Path) ->
         .collect();
 
     if names.is_empty() {
-        // 不含封面的包：把旧的清掉，让封面状态退回 pending，交给「重建封面」
-        let _ = crate::cache::clear_dir(cover_dir);
+        // 不含封面的包：临时目录留空即可，正式目录在替换阶段才会被换掉
+        std::fs::create_dir_all(cover_dir)?;
         return Ok(0);
     }
 
-    let _ = crate::cache::clear_dir(cover_dir);
     std::fs::create_dir_all(cover_dir)?;
 
     let mut written = 0;
@@ -1107,6 +1220,102 @@ mod tests {
         assert_eq!(kept, 1, "普通书的标注要保留");
     }
 
+    /// 排除隐私书时，OCR 页 / OCR 任务 / 译文任务与批次 / 标签都必须一起消失。
+    ///
+    /// 快照连接没有外键级联，只删 books 会留下这些表里的原文——
+    /// 备注、OCR 全文、译文都比书名更私密。
+    #[test]
+    fn export_without_private_drops_all_related_data() {
+        let dir = temp_dir("private-all-data");
+        let covers = dir.join("covers");
+        std::fs::create_dir_all(&covers).unwrap();
+
+        let conn = seeded_db(&dir); // 已有普通书 b1
+        seed_book(&conn, &dir, "p1", "私密书", true);
+
+        for (book, text) in [("p1", "隐私页原文"), ("b1", "普通页原文")] {
+            conn.execute(
+                "INSERT INTO ocr_pages (book_id, page, text, chars, engine, created_at)
+                 VALUES (?1, 0, ?2, 4, 'test', 0)",
+                rusqlite::params![book, text],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO ocr_jobs (book_id, total, done, status, engine, updated_at)
+                 VALUES (?1, 1, 1, 'done', 'test', 0)",
+                [book],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tags (name, created_at) VALUES ('共同标签', 0)",
+                [],
+            )
+            .ok(); // 重复插入无所谓
+            conn.execute(
+                "INSERT INTO book_tags (book_id, tag, added_at) VALUES (?1, '共同标签', 0)",
+                [book],
+            )
+            .unwrap();
+        }
+
+        for (job, book, src, dst) in [
+            ("job-private", "p1", "[\"隐私原文\"]", "[\"隐私译文\"]"),
+            ("job-public", "b1", "[\"普通原文\"]", "[\"普通译文\"]"),
+        ] {
+            conn.execute(
+                "INSERT INTO translation_jobs
+                   (id, book_id, task_type, status, scope_key, config_hash, config_json,
+                    prompt_version, total_batches, created_at, updated_at)
+                 VALUES (?1, ?2, 'epub', 'completed', 'all', 'h', '{}', 2, 1, 0, 0)",
+                rusqlite::params![job, book],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO translation_job_batches
+                   (job_id, seq, status, source_hash, source_text, translated_text, updated_at)
+                 VALUES (?1, 0, 'completed', 'h', ?2, ?3, 0)",
+                rusqlite::params![job, src, dst],
+            )
+            .unwrap();
+        }
+
+        let archive = dir.join("backup.zip");
+        export(&conn, &covers, &archive, false, false, "0.0.0-test").unwrap();
+
+        let file = std::fs::File::open(&archive).unwrap();
+        let mut zip = zip::ZipArchive::new(file).unwrap();
+        let out = dir.join("check.db");
+        {
+            let mut entry = zip.by_name(DB_ENTRY).unwrap();
+            let mut f = std::fs::File::create(&out).unwrap();
+            std::io::copy(&mut entry, &mut f).unwrap();
+        }
+        let snapshot = Connection::open(&out).unwrap();
+        let count = |sql: &str| -> i64 { snapshot.query_row(sql, [], |r| r.get(0)).unwrap() };
+
+        assert_eq!(count("SELECT COUNT(*) FROM books WHERE id = 'p1'"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM ocr_pages WHERE book_id = 'p1'"), 0, "OCR 页原文残留");
+        assert_eq!(count("SELECT COUNT(*) FROM ocr_jobs WHERE book_id = 'p1'"), 0, "OCR 任务残留");
+        assert_eq!(count("SELECT COUNT(*) FROM translation_jobs WHERE book_id = 'p1'"), 0, "翻译任务残留");
+        assert_eq!(
+            count("SELECT COUNT(*) FROM translation_job_batches WHERE job_id = 'job-private'"),
+            0,
+            "隐私书的原文与译文批次残留"
+        );
+        assert_eq!(count("SELECT COUNT(*) FROM book_tags WHERE book_id = 'p1'"), 0, "标签关联残留");
+        assert_eq!(count("SELECT COUNT(*) FROM annotations WHERE book_id = 'p1'"), 0);
+
+        // 普通书的数据必须完整保留
+        assert_eq!(count("SELECT COUNT(*) FROM books WHERE id = 'b1'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM ocr_pages WHERE book_id = 'b1'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM ocr_jobs WHERE book_id = 'b1'"), 1);
+        assert_eq!(
+            count("SELECT COUNT(*) FROM translation_job_batches WHERE job_id = 'job-public'"),
+            1
+        );
+        assert_eq!(count("SELECT COUNT(*) FROM book_tags WHERE book_id = 'b1'"), 1);
+    }
+
     fn seed_book(conn: &Connection, dir: &Path, id: &str, title: &str, private: bool) {
         db::upsert_book(
             conn,
@@ -1472,4 +1681,143 @@ mod tests {
         cfg.url = "dav.example.com".into();
         assert!(join(&cfg, "").is_err(), "缺协议要直接说清楚");
     }
+    /// 造一个「manifest 合法但库内容是垃圾」的备份包。
+    fn fake_archive(dir: &Path, db_bytes: &[u8], cover_count: usize) -> PathBuf {
+        let archive = dir.join("fake.zip");
+        let file = std::fs::File::create(&archive).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let manifest = Manifest {
+            app: BACKUP_APP.into(),
+            format: BACKUP_FORMAT,
+            version: "test".into(),
+            created_at: 0,
+            books: 1,
+            covers: cover_count,
+            private_books: 0,
+            platform: "test".into(),
+        };
+        zw.start_file(MANIFEST_ENTRY, opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+        zw.start_file(DB_ENTRY, opts).unwrap();
+        zw.write_all(db_bytes).unwrap();
+        zw.finish().unwrap();
+        archive
+    }
+
+    fn book_count(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM books", [], |r| r.get(0)).unwrap()
+    }
+
+    /// 损坏的 ZIP 必须在碰数据库之前就被拒绝。
+    #[test]
+    fn restore_rejects_corrupt_zip_without_touching_db() {
+        let dir = temp_dir("restore-bad-zip");
+        let mut conn = seeded_db(&dir);
+        let archive = dir.join("broken.zip");
+        std::fs::write(&archive, b"not a zip file").unwrap();
+
+        let err = restore(&mut conn, &dir.join("covers"), &archive).unwrap_err();
+        assert!(err.to_string().contains("") || !err.to_string().is_empty());
+        assert_eq!(book_count(&conn), 1, "恢复失败后原库不能变");
+    }
+
+    /// manifest 与库内容不符时必须在替换前拦下。
+    ///
+    /// 用「合法 SQLite 但书数不符」的包：老实现不校验，会直接把库换掉，
+    /// 这条测试在老实现上会失败。
+    #[test]
+    fn restore_validates_manifest_before_swapping() {
+        let dir = temp_dir("restore-bad-manifest");
+        let mut conn = seeded_db(&dir);
+        let empty_db = dir.join("empty.db");
+        {
+            let c = Connection::open(&empty_db).unwrap();
+            db::init(&c).unwrap();
+        }
+        let archive = fake_archive(&dir, &std::fs::read(&empty_db).unwrap(), 0);
+
+        let err = restore(&mut conn, &dir.join("covers"), &archive).unwrap_err();
+        assert!(
+            err.to_string().contains("不符"),
+            "{err}"
+        );
+        assert_eq!(book_count(&conn), 1, "校验失败不能覆盖原库");
+    }
+
+    /// SQLite 损坏页也要在替换前拦下。
+    #[test]
+    fn restore_rejects_corrupt_sqlite_before_swapping() {
+        let dir = temp_dir("restore-corrupt-db");
+        let mut conn = seeded_db(&dir);
+        let archive = fake_archive(&dir, b"this is not sqlite", 0);
+
+        let err = restore(&mut conn, &dir.join("covers"), &archive).unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert_eq!(book_count(&conn), 1, "校验失败不能覆盖原库");
+    }
+
+    /// 库已经写回、封面写回失败时，原库与原封面目录都要还原。
+    #[test]
+    fn restore_rolls_back_db_and_covers_on_late_failure() {
+        let dir = temp_dir("restore-rollback");
+        let covers = dir.join("covers");
+        std::fs::create_dir_all(&covers).unwrap();
+        std::fs::write(covers.join("b1.jpg"), b"original-cover").unwrap();
+
+        let mut conn = seeded_db(&dir);
+        conn.execute("UPDATE books SET title = '原标题' WHERE id = 'b1'", [])
+            .unwrap();
+        let archive = dir.join("backup.zip");
+        // 造一个把书名改掉的备份
+        {
+            let snapshot = dir.join("source.db");
+            conn.backup("main", &snapshot, None::<fn(rusqlite::backup::Progress)>)
+                .unwrap();
+            {
+                let other = Connection::open(&snapshot).unwrap();
+                other
+                    .execute("UPDATE books SET title = '备份里的标题' WHERE id = 'b1'", [])
+                    .unwrap();
+            }
+            let file = std::fs::File::create(&archive).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            let manifest = Manifest {
+                app: BACKUP_APP.into(),
+                format: BACKUP_FORMAT,
+                version: "test".into(),
+                created_at: 0,
+                books: 1,
+                covers: 1,
+                private_books: 0,
+                platform: "test".into(),
+            };
+            zw.start_file(MANIFEST_ENTRY, opts).unwrap();
+            zw.write_all(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+            zw.start_file(DB_ENTRY, opts).unwrap();
+            zw.write_all(&std::fs::read(&snapshot).unwrap()).unwrap();
+            zw.start_file(format!("{COVER_PREFIX}b1.jpg"), opts).unwrap();
+            zw.write_all(b"backup-cover").unwrap();
+            zw.finish().unwrap();
+        }
+
+        set_fail_after_db_restore(true);
+        let err = restore(&mut conn, &covers, &archive).unwrap_err();
+        set_fail_after_db_restore(false);
+
+        assert!(err.to_string().contains("封面"), "{err}");
+        let title: String = conn
+            .query_row("SELECT title FROM books WHERE id = 'b1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "原标题", "写回失败后原库要还原");
+        assert_eq!(
+            std::fs::read(covers.join("b1.jpg")).unwrap(),
+            b"original-cover",
+            "写回失败后原封面要还原"
+        );
+    }
+
 }

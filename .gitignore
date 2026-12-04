@@ -91,6 +91,9 @@ docs/TRANSLATION_PLAN_REVIEW.md
 docs/TRANSLATION_VERIFY.md
 docs/TRANSLATION_TASK_ENGINE_DESIGN.md
 
+# 隐私与数据完整性审计及修复计划（2026-12-04，本地保留）
+docs/CENRO_OTHER_FEATURES_AUDIT_AND_FIX.md
+
 # 宣传素材（朋友圈卡片、海报、二维码、出图脚本）：只在本地用，不进仓库
 docs/promo/
 

@@ -708,6 +708,15 @@ impl JobRuntime {
         }
     }
 
+    /// 清掉所有控制块。备份恢复后旧任务的暂停/取消旗子必须一起消失，
+    /// 否则恢复进来的是新库里的任务，旗子却还挂着旧会话的状态。
+    pub fn clear_controls(&self) {
+        match self.controls.lock() {
+            Ok(mut m) => m.clear(),
+            Err(e) => e.into_inner().clear(),
+        }
+    }
+
     /// 叫醒 worker（新建任务、点继续、点重试之后）。
     pub fn notify(&self) {
         match self.signal.lock() {

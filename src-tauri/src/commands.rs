@@ -12,7 +12,7 @@ use rusqlite::OptionalExtension;
 use tauri::{AppHandle, Manager, State};
 
 fn lock_conn<'a>(
-    state: &'a State<'_, AppState>,
+    state: &'a AppState,
 ) -> Result<std::sync::MutexGuard<'a, rusqlite::Connection>> {
     state
         .db
@@ -125,7 +125,7 @@ use std::path::{Path, PathBuf};
 /// 关键是**返回和「查无此书」完全一样的错误**：如果这里回 403 / 「无权访问」，
 /// 就等于告诉对方「这个 id 存在，只是不给你看」。id 是路径哈希，能算出来，
 /// 所以这条守卫不是可选装饰。
-fn visible_book(state: &State<'_, AppState>, id: &str) -> Result<Book> {
+fn visible_book(state: &AppState, id: &str) -> Result<Book> {
     let conn = lock_conn(state)?;
     let book = db::get_book(&conn, id)?
         .ok_or_else(|| AppError::Other("书籍不存在，请重新扫描书库".into()))?;
@@ -156,6 +156,9 @@ pub fn open_text_book(state: State<'_, AppState>, id: String) -> Result<TextBook
 }
 
 /// 按字节区间取正文。区间会被夹到字符边界，前端传任意值都不会 panic。
+///
+/// 实现放在 `read_text_range_inner`，好让「锁定后不能读缓存正文」能直接单测——
+/// Tauri 的 `State` 包装没法在测试里构造，但 `AppState` 可以。
 #[tauri::command]
 pub fn read_text_range(
     state: State<'_, AppState>,
@@ -163,6 +166,37 @@ pub fn read_text_range(
     start: usize,
     end: usize,
 ) -> Result<String> {
+    read_text_range_inner(&state, &id, start, end)
+}
+
+fn read_text_range_inner(
+    state: &AppState,
+    id: &str,
+    start: usize,
+    end: usize,
+) -> Result<String> {
+    /*
+     * 鉴权必须在任何缓存读取之前，且不能因为「命中缓存」就跳过。
+     *
+     * 原来只有缓存未命中时才走 `book_path()`（里面有 `visible_book`），
+     * 于是隐私书锁上之后，只要正文还在 text_cache 里，就能继续一字一句读出来。
+     * 自动过期没有回调，这里顺带把「因锁定而拒绝」的那条缓存清掉，
+     * 不让明文一直留在内存里；公开书不受影响，不会每次都重新解码。
+     */
+    if let Err(e) = visible_book(state, id) {
+        let cache_is_this_book = state
+            .text_cache
+            .lock()
+            .map(|c| c.as_ref().map(|x| x.book_id == id).unwrap_or(false))
+            .unwrap_or(false);
+        if !state.unlocked() && cache_is_this_book {
+            if let Ok(mut cache) = state.text_cache.lock() {
+                *cache = None;
+            }
+        }
+        return Err(e);
+    }
+
     let cached = {
         let cache = state
             .text_cache
@@ -173,14 +207,14 @@ pub fn read_text_range(
 
     // 缓存未命中（例如应用重启后直接进入阅读页）时补加载
     if !cached {
-        let path = book_path(&state, &id)?;
-        let (_, full) = load_plain_text(&state, &id, Path::new(&path))?;
+        let path = visible_book(state, id)?.path;
+        let (_, full) = load_plain_text(state, id, Path::new(&path))?;
         let mut cache = state
             .text_cache
             .lock()
             .map_err(|_| AppError::Other("文本缓存不可用".into()))?;
         *cache = Some(crate::CachedText {
-            book_id: id.clone(),
+            book_id: id.to_string(),
             text: full,
         });
     }
@@ -200,7 +234,7 @@ pub fn read_text_range(
 /// 按书籍格式选择解码器：TXT 走编码探测，MOBI 走 PDB/PalmDOC 解析。
 /// 两者都产出「编码名 + 全文」，下游切章、区间读取、进度模型完全共用。
 fn load_plain_text(
-    state: &State<'_, AppState>,
+    state: &AppState,
     id: &str,
     path: &Path,
 ) -> Result<(TextBook, String)> {
@@ -551,6 +585,19 @@ pub struct RemoveReport {
 ///
 /// 顺序是有意的：文件移动失败时数据库保持原样，不会出现「记录没了文件还在」。
 /// 反过来「文件已移走但删记录失败」概率极低，此时如实报错，并说明文件在回收站里。
+/// 删书记录时一并清掉附属数据。
+///
+/// `ocr_pages` / `ocr_jobs` 没有书籍外键，光删 books 会把 OCR 出的全文留在库里：
+/// 既是隐私残留，重新导入同一路径时又会混进新书。放在一个事务里，
+/// 免得删了书却留着 OCR、或者反过来。
+fn purge_book_record(conn: &rusqlite::Connection, id: &str) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    crate::ocr::clear_book(&tx, id)?;
+    db::delete_book(&tx, id)?;
+    tx.commit()?;
+    Ok(())
+}
+
 #[tauri::command]
 pub fn remove_book(
     state: State<'_, AppState>,
@@ -627,7 +674,7 @@ pub fn remove_book(
 
     let deleted = {
         let conn = lock_conn(&state)?;
-        db::delete_book(&conn, &id)
+        purge_book_record(&conn, &id)
     };
 
     if let Err(e) = deleted {
@@ -1010,11 +1057,48 @@ pub fn backup_delete_local(state: State<'_, AppState>, path: String) -> Result<(
     Ok(())
 }
 
+/*
+ * 恢复备份是维护操作，必须夹住 worker 的生命周期。
+ *
+ * worker 在网络请求期间不持数据库锁，却持着租约——如果这时候恢复把库换了，
+ * 它带着旧任务的结果回来，会往新库里写。所以恢复全程持有 lifecycle 锁：
+ * 锁序永远是 lifecycle → db，与 worker 的 tick 一致；新任务抢不到，
+ * 已有租约则直接拒绝恢复，让用户先取消。
+ */
+#[derive(Debug)]
+struct RestoreGuard<'a> {
+    _leases: std::sync::MutexGuard<'a, std::collections::HashMap<String, std::time::Instant>>,
+}
+
+fn restore_runtime_begin(runtime: &crate::jobs::JobRuntime) -> Result<RestoreGuard<'_>> {
+    let leases = runtime.lifecycle.lock();
+    if !leases.is_empty() {
+        return Err(AppError::Other(
+            "还有翻译任务正在运行，等它结束或先取消，再恢复备份".into(),
+        ));
+    }
+    Ok(RestoreGuard { _leases: leases })
+}
+
+/// 恢复完成后的收尾：清掉旧会话的控制块，把备份里 running 的任务重新排队，
+/// 再叫醒 worker。不做这一步的话，任务面板会一直显示「翻译中」却没人处理。
+fn restore_runtime_finish(
+    conn: &rusqlite::Connection,
+    runtime: &crate::jobs::JobRuntime,
+) -> Result<()> {
+    runtime.clear_controls();
+    crate::jobs::recover_after_restart(conn)?;
+    runtime.notify();
+    Ok(())
+}
+
 /// 用备份覆盖当前书库。书籍文件本身不动，只还原书架记录、进度与封面。
 #[tauri::command]
 pub async fn backup_restore(app: AppHandle, path: String) -> Result<RestoreReport> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
+        // 先拿生命周期锁（lifecycle → db），期间 worker 不能领新任务
+        let guard = restore_runtime_begin(&state.jobs)?;
         let mut conn = state
             .db
             .lock()
@@ -1024,7 +1108,9 @@ pub async fn backup_restore(app: AppHandle, path: String) -> Result<RestoreRepor
                 crate::logging::failure("backup", "恢复失败", &e);
                 e
             })?;
+        restore_runtime_finish(&conn, &state.jobs)?;
         drop(conn);
+        drop(guard);
         crate::logging::info(
             "backup",
             format!("恢复完成：{} 本 · 封面 {}", report.books, report.covers),
@@ -1118,12 +1204,15 @@ pub async fn webdav_restore(
 ) -> Result<RestoreReport> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
+        let guard = restore_runtime_begin(&state.jobs)?;
         let mut conn = state
             .db
             .lock()
             .map_err(|_| AppError::Other("数据库连接不可用".into()))?;
         let report = backup::webdav_restore(&mut conn, &state.cover_dir, &config, &name)?;
+        restore_runtime_finish(&conn, &state.jobs)?;
         drop(conn);
+        drop(guard);
 
         if let Ok(mut cache) = state.text_cache.lock() {
             *cache = None;
@@ -1760,6 +1849,10 @@ pub fn privacy_lock(state: State<'_, AppState>) -> Result<()> {
         session.lock();
         session.reset_failures();
     }
+    // 正文缓存里可能有刚读过的隐私书；锁上就不该再留明文
+    if let Ok(mut cache) = state.text_cache.lock() {
+        *cache = None;
+    }
     Ok(())
 }
 
@@ -1791,6 +1884,9 @@ pub fn privacy_disable(state: State<'_, AppState>, pin: String) -> Result<()> {
     if let Ok(mut session) = state.privacy.lock() {
         session.lock();
         session.reset_failures();
+    }
+    if let Ok(mut cache) = state.text_cache.lock() {
+        *cache = None;
     }
     Ok(())
 }
@@ -3203,5 +3299,215 @@ mod backup_export_lock_tests {
             1,
             "打包期间数据库锁没放开，导出备份会把整个界面拖住"
         );
+    }
+}
+
+#[cfg(test)]
+mod text_cache_privacy_tests {
+    use super::*;
+    use crate::privacy::PrivacyConfig;
+    use std::sync::{Arc, Mutex};
+
+    const BODY: &str = "第一章 秘密正文，锁定后不该还能读到。";
+
+    fn fixture() -> (AppState, String, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "cenro-txt-cache-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let conn = db::open(&dir.join("test.db")).unwrap();
+        db::init(&conn).unwrap();
+        let id = "private-book".to_string();
+        conn.execute(
+            "INSERT INTO books (id, type, format, path, size, mtime, title, private, added_at)
+             VALUES (?1, 'novel', 'txt', ?2, ?3, 0, '秘密', 1, 0)",
+            rusqlite::params![
+                id,
+                dir.join("secret.txt").to_string_lossy().as_ref(),
+                BODY.len() as i64
+            ],
+        )
+        .unwrap();
+
+        let state = AppState {
+            db: Arc::new(Mutex::new(conn)),
+            cover_dir: dir.join("covers"),
+            text_cache: Mutex::new(None),
+            comic_cache: dir.join("comic"),
+            epub_cache: dir.join("epub"),
+            data_dir: dir.clone(),
+            backup_dir: dir.join("backups"),
+            startup_book: Mutex::new(None),
+            ocr: crate::ocr::Ocr::new(),
+            privacy: Mutex::new(crate::privacy::Session::default()),
+            privacy_config: Mutex::new(PrivacyConfig {
+                enabled: true,
+                pin_hash: "test".into(),
+                lock_after_minutes: 0,
+            }),
+            jobs: Arc::new(crate::jobs::JobRuntime::new()),
+        };
+        (state, "private-book".into(), dir)
+    }
+
+    /// 隐私书正文进缓存后锁定：再读必须拒绝，不能因为命中缓存就跳过鉴权。
+    #[test]
+    fn locked_private_book_cannot_read_cached_text() {
+        let (state, id, _dir) = fixture();
+        state.privacy.lock().unwrap().unlock();
+        *state.text_cache.lock().unwrap() = Some(crate::CachedText {
+            book_id: id.clone(),
+            text: BODY.into(),
+        });
+
+        assert_eq!(read_text_range_inner(&state, &id, 0, BODY.len()).unwrap(), BODY);
+
+        state.privacy.lock().unwrap().lock();
+        let err = read_text_range_inner(&state, &id, 0, BODY.len()).unwrap_err();
+        assert!(
+            err.to_string().contains("不存在"),
+            "锁定后必须当书不存在，不能返回缓存正文：{err}"
+        );
+    }
+
+    /// 缓存里是隐私书正文，锁定后连别的 id 也不能借它返回内容。
+    #[test]
+    fn locked_cache_cannot_be_read_through_another_id() {
+        let (state, id, _dir) = fixture();
+        state.privacy.lock().unwrap().unlock();
+        *state.text_cache.lock().unwrap() = Some(crate::CachedText {
+            book_id: id.clone(),
+            text: BODY.into(),
+        });
+        state.privacy.lock().unwrap().lock();
+
+        assert!(read_text_range_inner(&state, &id, 0, 3).is_err());
+        assert!(
+            read_text_range_inner(&state, "some-other-id", 0, 3).is_err(),
+            "别的 id 也不该读到缓存里的隐私正文"
+        );
+    }
+}
+
+#[cfg(test)]
+mod book_delete_ocr_tests {
+    use super::*;
+
+    fn fixture() -> (rusqlite::Connection, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("cenro-del-ocr-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = db::open(&dir.join("test.db")).unwrap();
+        db::init(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO books (id, type, format, path, size, mtime, title, added_at)
+             VALUES ('b1', 'pdf', 'pdf', ?1, 1, 0, '扫描件', 0)",
+            [dir.join("scan.pdf").to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ocr_pages (book_id, page, text, chars, engine, created_at)
+             VALUES ('b1', 0, '这是一页识别出来的正文', 11, 'test', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ocr_jobs (book_id, total, done, status, engine, updated_at)
+             VALUES ('b1', 10, 10, 'done', 'test', 0)",
+            [],
+        )
+        .unwrap();
+        (conn, dir)
+    }
+
+    #[test]
+    fn deleting_book_clears_ocr_data() {
+        let (conn, _dir) = fixture();
+        purge_book_record(&conn, "b1").unwrap();
+
+        let pages: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ocr_pages WHERE book_id = 'b1'", [], |r| r.get(0))
+            .unwrap();
+        let jobs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ocr_jobs WHERE book_id = 'b1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pages, 0, "删书后 OCR 页文本必须清掉");
+        assert_eq!(jobs, 0, "删书后 OCR 任务必须清掉");
+    }
+
+    /// 重新导入同一路径后不该读到上一版的 OCR 文本。
+    #[test]
+    fn reimport_does_not_inherit_old_ocr() {
+        let (conn, dir) = fixture();
+        purge_book_record(&conn, "b1").unwrap();
+        conn.execute(
+            "INSERT INTO books (id, type, format, path, size, mtime, title, added_at)
+             VALUES ('b1', 'pdf', 'pdf', ?1, 1, 0, '扫描件', 0)",
+            [dir.join("scan.pdf").to_string_lossy().as_ref()],
+        )
+        .unwrap();
+
+        let text: Option<String> = conn
+            .query_row("SELECT text FROM ocr_pages WHERE book_id = 'b1' AND page = 0", [], |r| r.get(0))
+            .ok();
+        let found = text
+            .as_deref()
+            .and_then(|t| crate::ocr::find_in_page(t, "识别出来", 20))
+            .is_some();
+        assert!(!found, "重新导入后不该命中旧书的 OCR 文本");
+    }
+}
+
+#[cfg(test)]
+mod restore_runtime_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    #[test]
+    fn restore_is_rejected_while_a_job_holds_a_lease() {
+        let runtime = crate::jobs::JobRuntime::new();
+        runtime.lifecycle.lock().insert("j1".into(), Instant::now());
+
+        let err = restore_runtime_begin(&runtime).unwrap_err();
+        assert!(err.to_string().contains("正在运行"), "{err}");
+    }
+
+    /// 恢复后备份里 running 的任务必须回到 queued，旧控制块要清掉，
+    /// 否则面板显示「翻译中」，但 worker 不会再领它。
+    #[test]
+    fn restore_requeues_jobs_and_clears_old_controls() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        db::init(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO books (id, type, format, path, size, mtime, title, added_at)
+             VALUES ('b1', 'novel', 'txt', '/tmp/b1.txt', 1, 0, '书', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO translation_jobs
+               (id, book_id, task_type, status, scope_key, config_hash, config_json,
+                prompt_version, total_batches, created_at, updated_at)
+             VALUES ('j1', 'b1', 'novel', 'running', 'all', 'h', '{}', 2, 1, 0, 0)",
+            [],
+        )
+        .unwrap();
+
+        let runtime = crate::jobs::JobRuntime::new();
+        runtime.install_control("j1", Arc::new(crate::jobs::JobControl::new()));
+
+        {
+            let guard = restore_runtime_begin(&runtime).unwrap();
+            restore_runtime_finish(&conn, &runtime).unwrap();
+            drop(guard);
+        }
+
+        let status: String = conn
+            .query_row("SELECT status FROM translation_jobs WHERE id = 'j1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(status, "queued", "恢复后的 running 任务必须能被重新领取");
+        assert!(runtime.control_of("j1").is_none(), "旧会话的暂停/取消旗子要清掉");
     }
 }
