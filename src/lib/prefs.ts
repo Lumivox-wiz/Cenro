@@ -145,7 +145,16 @@ export interface Prefs {
    * 让用户去选「我现在读的是小说还是漫画」，是让用户替程序判断。
    */
   translateMode: TranslateMode;
+  /**
+   * 正文译文的显示方式：off 只看原文 / parallel 段内对照 / replace 只看译文。
+   *
+   * 这是阅读时的临时视角，默认关——翻译是用户主动发起的动作，
+   * 不能在没建过任务时就在正文里塞东西。
+   */
+  translationView: TranslationView;
 }
+
+export type TranslationView = "off" | "parallel" | "replace";
 
 /*
  * API Key 不在 prefs 里，也不在 localStorage 里。
@@ -199,6 +208,7 @@ export const DEFAULT_PREFS: Prefs = {
   translateModel: "local",
   translateTarget: "简体中文",
   translateMode: "fluent",
+  translationView: "off",
 };
 
 export function loadPrefs(): Prefs {

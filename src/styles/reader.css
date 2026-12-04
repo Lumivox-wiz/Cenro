@@ -95,6 +95,22 @@
   margin: 0;
 }
 
+/* 段内译文：只靠字号与颜色区分，不加边框底色——正文的安静感不能被打断。
+   user-select: none 不是摆设：划线锚点只认原文，选中译文没有意义。 */
+.inline-translation {
+  display: block;
+  margin-top: 0.35em;
+  color: var(--c-text-secondary);
+  font-size: 0.92em;
+  line-height: var(--reader-line-height);
+  user-select: none;
+}
+
+/* 替换模式：原文节点仍在 DOM 里，划线坐标才不会平移 */
+[data-inline-source] {
+  display: none;
+}
+
 /* 滚动模式 */
 .reader-scroll {
   height: 100%;

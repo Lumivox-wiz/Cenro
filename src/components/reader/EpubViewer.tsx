@@ -14,8 +14,10 @@ import {
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { annotationApi, epubApi, errorText, type Annotation, type JobScope } from "../../api";
 import type { Book, EpubMeta, Progress } from "../../types";
-import type { Prefs } from "../../lib/prefs";
+import type { Prefs, TranslationView } from "../../lib/prefs";
 import { sanitizeXhtml } from "../../lib/sanitize";
+import { applyInlineTranslation, EPUB_BLOCK_SELECTOR } from "../../lib/inlineTranslation";
+import { useInlineTranslation } from "../../lib/useInlineTranslation";
 import { rewriteImages } from "../../lib/epubAssets";
 import { resolvePageWidth } from "../../lib/pageWidth";
 import { focusChromeBand } from "../../lib/a11y";
@@ -79,6 +81,8 @@ interface Props {
     scope: JobScope;
     chapterRef: string;
   }) => void;
+  /** 切换正文里的译文显示方式（存进 prefs） */
+  onTranslationViewChange?: (view: TranslationView) => void;
 }
 
 export default function EpubViewer({
@@ -88,12 +92,15 @@ export default function EpubViewer({
   onProgress,
   onOpenSettings,
   onTranslateChapter,
+  onTranslationViewChange,
 }: Props) {
   const [meta, setMeta] = useState<EpubMeta | null>(null);
   const [chapterIndex, setChapterIndex] = useState(0);
   const [html, setHtml] = useState("");
   const [page, setPage] = useState(0);
   const [pageCount, setPageCount] = useState(1);
+  // 注入译文会改变列内布局，注入方 bump 一次让页数重测
+  const [layoutToken, setLayoutToken] = useState(0);
   // 初值不超过窗口宽，避免首帧列宽超过屏幕（Android WebView 默认尺寸布局）
   const [pageWidth, setPageWidth] = useState(() =>
     resolvePageWidth(null, prefs.readerPageWidth, prefs.readerMargin),
@@ -287,7 +294,7 @@ export default function EpubViewer({
     } else {
       setPage((current) => Math.min(current, count - 1));
     }
-  }, [html, mode, pageWidth, prefs.readerFontSize, prefs.readerLineHeight, viewportH]);
+  }, [html, mode, pageWidth, prefs.readerFontSize, prefs.readerLineHeight, viewportH, layoutToken]);
 
   /*
    * 滚动模式：工具栏呼出 / 收起改变正文让位，滚动容器位置随之变化。
@@ -472,9 +479,7 @@ export default function EpubViewer({
     if (!onTranslateChapter || !chapter || !html.trim()) return;
 
     const doc = new DOMParser().parseFromString(html, "text/html");
-    const blocks = doc.querySelectorAll(
-      "p, li, blockquote, dd, dt, figcaption, pre, h1, h2, h3, h4, h5, h6",
-    );
+    const blocks = doc.querySelectorAll(EPUB_BLOCK_SELECTOR);
     const paragraphs: string[] = [];
     blocks.forEach((el) => {
       // 嵌套列表的 <li> 会把父项的文字再交一遍，跳过
@@ -516,6 +521,7 @@ export default function EpubViewer({
   }, [markNotice]);
 
   const currentHref = chapters[chapterIndex]?.href ?? "";
+  const inlineIndex = useInlineTranslation(book.id, prefs.translationView !== "off");
 
   /** 本章要画的区间：EPUB 的章身份是 href，不是序号 */
   const chapterMarks = useMemo<MarkSpec[]>(() => {
@@ -535,19 +541,26 @@ export default function EpubViewer({
   }, [annotations, currentHref]);
 
   /*
-   * 画线。EPUB 的正文是 React 用 innerHTML 塞进去的，
-   * 每次换章都是整块替换，所以这里只要在提交之后重画就行，
-   * 不需要像纯文本那样自己接管节点。
+   * 内嵌译文 + 画线。顺序不能反：译文节点带标记，划线收集文本时会跳过它们，
+   * 所以先注入再画，划线坐标仍是纯原文的，切模式不会错位。
    */
   useLayoutEffect(() => {
     const el = textRef.current;
     if (!el || !html) return;
+    applyInlineTranslation(
+      el,
+      currentHref ? `href:${currentHref}` : null,
+      inlineIndex,
+      prefs.translationView,
+      "epub",
+    );
+    setLayoutToken((n) => n + 1);
     if (chapterMarks.length === 0) {
       clearMarks(el);
       return;
     }
     paintMarks(el, chapterMarks);
-  }, [html, chapterMarks]);
+  }, [html, chapterMarks, currentHref, inlineIndex, prefs.translationView]);
 
   const createMark = useCallback(
     async (kind: "highlight" | "note", target: SelectionTarget, note: string | null) => {
@@ -1069,6 +1082,27 @@ export default function EpubViewer({
         </div>
 
         <div className="reader-page-indicator">{positionText}</div>
+
+        {onTranslationViewChange && (
+          <div className="reader-mode-toggle" role="group" aria-label="正文译文">
+            {(
+              [
+                ["off", "原文"],
+                ["parallel", "对照"],
+                ["replace", "译文"],
+              ] as const
+            ).map(([value, label]) => (
+              <button
+                key={value}
+                aria-pressed={prefs.translationView === value}
+                onClick={() => onTranslationViewChange(value)}
+                title={value === "off" ? "只看原文" : value === "parallel" ? "段内对照" : "只看译文"}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
 
         <div className="reader-mode-toggle" role="group" aria-label="阅读模式">
           <button

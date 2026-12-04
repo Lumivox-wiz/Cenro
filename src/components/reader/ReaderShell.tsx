@@ -14,7 +14,9 @@ import {
 import type { Book, Progress } from "../../types";
 import type { JobScope } from "../../api";
 import { annotationApi, errorText, type Annotation } from "../../api";
-import type { Prefs } from "../../lib/prefs";
+import type { Prefs, TranslationView } from "../../lib/prefs";
+import { applyInlineTranslation } from "../../lib/inlineTranslation";
+import { useInlineTranslation } from "../../lib/useInlineTranslation";
 import { PAGE_GAP, useTextReader, type ReaderMode } from "../../lib/useTextReader";
 import { focusChromeBand } from "../../lib/a11y";
 import { useAnnounce } from "../../lib/useAnnounce";
@@ -72,6 +74,8 @@ interface Props {
     scope: JobScope;
     chapterRef: string;
   }) => void;
+  /** 切换正文里的译文显示方式（存进 prefs） */
+  onTranslationViewChange?: (view: TranslationView) => void;
 }
 
 export default function ReaderShell({
@@ -81,6 +85,7 @@ export default function ReaderShell({
   onProgress,
   onOpenSettings,
   onTranslateChapter,
+  onTranslationViewChange,
 }: Props) {
   const reader = useTextReader({ book, prefs, onProgress });
   const {
@@ -90,6 +95,7 @@ export default function ReaderShell({
     content,
     mode,
     setMode,
+    relayout,
     chapters,
     chapterIndex,
     enterDir,
@@ -183,6 +189,27 @@ export default function ReaderShell({
     }
     return out;
   }, [annotations, chapterIndex]);
+
+  const inlineIndex = useInlineTranslation(book.id, prefs.translationView !== "off");
+
+  /*
+   * 正文里的译文。ReaderText 会在 text / marks / mode 变化时整段重写 DOM，
+   * 重写会把译文节点一起抹掉，所以这几个依赖都在——每次重写后重新注入。
+   * 划线坐标按原文算、译文节点被收集器跳过，两者不会互相污染。
+   */
+  useLayoutEffect(() => {
+    const el = textRef.current;
+    if (!el || !content) return;
+    applyInlineTranslation(
+      el,
+      `txt:${chapterIndex + 1}`,
+      inlineIndex,
+      prefs.translationView,
+      "txt",
+    );
+    // 译文插进来改变了列内布局，页数必须跟着重测
+    relayout();
+  }, [content, chapterIndex, chapterMarks, inlineIndex, mode, prefs.translationView, relayout]);
 
   /**
    * 落库一条划线。
@@ -604,7 +631,7 @@ export default function ReaderShell({
       tabIndex={-1}
     >
       <div className="reader-scroll-inner">
-        <div className="reader-text">{content}</div>
+        <ReaderText className="reader-text" text={content} marks={chapterMarks} innerRef={textRef} />
       </div>
     </div>
   );
@@ -778,6 +805,27 @@ export default function ReaderShell({
         </div>
 
         <div className="reader-page-indicator">{positionText}</div>
+
+        {onTranslationViewChange && (
+          <div className="reader-mode-toggle" role="group" aria-label="正文译文">
+            {(
+              [
+                ["off", "原文"],
+                ["parallel", "对照"],
+                ["replace", "译文"],
+              ] as const
+            ).map(([value, label]) => (
+              <button
+                key={value}
+                aria-pressed={prefs.translationView === value}
+                onClick={() => onTranslationViewChange(value)}
+                title={value === "off" ? "只看原文" : value === "parallel" ? "段内对照" : "只看译文"}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
 
         <div className="reader-mode-toggle" role="group" aria-label="翻页模式">
           <button

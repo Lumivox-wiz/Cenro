@@ -41,9 +41,28 @@ export interface SelectionTarget {
   rect: { left: number; top: number; right: number; bottom: number };
 }
 
-/** 容器内文本总长（码元）。用于把锚点裁到合法范围。 */
+/** 节点是否落在译文里。译文只负责显示，不进划线坐标体系。 */
+export function isInTranslation(node: Node): boolean {
+  let el = node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
+  while (el) {
+    if ((el as HTMLElement).dataset?.inlineTranslation !== undefined) return true;
+    el = el.parentElement;
+  }
+  return false;
+}
+
+/**
+ * 译文节点不进坐标体系。内嵌译文后，插入点之后的字符如果不排除它们，
+ * 全部旧锚点都会整体平移——`paintMarks` 的原文校验会失败，划线直接消失。
+ */
+const SOURCE_ONLY: NodeFilter = {
+  acceptNode: (node) =>
+    isInTranslation(node) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
+};
+
+/** 容器内**原文**文本总长（码元）。译文不算。 */
 export function textLength(root: Element): number {
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, SOURCE_ONLY);
   let total = 0;
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     total += (node as Text).data.length;
@@ -52,18 +71,30 @@ export function textLength(root: Element): number {
 }
 
 /**
- * 把一个 DOM 位置换算成容器内字符下标。
+ * 把一个 DOM 位置换算成容器内**原文**字符下标。
  *
- * 用 Range 而不是自己遍历文本节点：选区端点可能落在元素节点上
- * （三击整段、拖到段落边界时就是这样），逐节点累加的写法要额外处理
- * 「元素节点 + childIndex」这一支，而 Range 天然懂。
+ * 端点本身落在译文里时返回 null——划线锚点只能落在原文上，否则切模式后会错位。
+ * 端点落在元素节点上（三击整段、拖到段落边界）用 Range 求长度，
+ * 再减去区间里的译文字符数；落在文本节点上就直接按原文节点累加，最稳。
  */
 function offsetAt(root: Element, node: Node, offset: number): number | null {
+  if (isInTranslation(node)) return null;
   try {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const span = sourceTextSpans(root).find((s) => s.node === node);
+      return span ? span.start + Math.min(offset, span.node.data.length) : null;
+    }
     const range = document.createRange();
     range.selectNodeContents(root);
     range.setEnd(node, offset);
-    return range.toString().length;
+    let length = range.toString().length;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      if (isInTranslation(n) && range.comparePoint(n, 0) === 0) {
+        length -= (n as Text).data.length;
+      }
+    }
+    return length;
   } catch {
     return null;
   }
@@ -81,7 +112,12 @@ export function readSelection(root: Element): SelectionTarget | null {
   const end = offsetAt(root, range.endContainer, range.endOffset);
   if (start == null || end == null || end <= start) return null;
 
-  const raw = range.toString();
+  // 必须用原文串算长度：Range.toString() 会把选区里的译文一起算进去，
+  // 那样 anchor.len 就不是原文下标长度，切模式后划线会错位。
+  const full = sourceTextSpans(root)
+    .map((s) => s.node.data)
+    .join("");
+  const raw = full.slice(start, end);
   // 首尾空白不算「选中了文字」：手指拖过行尾很容易带上换行
   const text = raw.trim();
   if (!text) return null;
@@ -116,9 +152,9 @@ interface TextSpan {
   start: number;
 }
 
-/** 把 root 里的文本节点逐个记下起始下标（一次遍历，之后偏移不再重算） */
-function collectText(root: Element): TextSpan[] {
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+/** 把 root 里的**原文**文本节点逐个记下起始下标（一次遍历，之后偏移不再重算） */
+export function sourceTextSpans(root: Element): TextSpan[] {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, SOURCE_ONLY);
   const spans: TextSpan[] = [];
   let acc = 0;
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
@@ -174,7 +210,7 @@ export function paintMarks(root: Element, marks: MarkSpec[]): Set<string> {
   const painted = new Set<string>();
   if (marks.length === 0) return painted;
 
-  const spans = collectText(root);
+  const spans = sourceTextSpans(root);
   const full = spans.map((s) => s.node.data).join("");
   const total = full.length;
 

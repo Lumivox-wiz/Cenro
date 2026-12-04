@@ -146,6 +146,53 @@ const SCRIPT = String.raw`(async () => {
     await back();
   }
 
+  // ---- 正文内嵌译文：对照 / 替换都不能改动划线用的原文坐标 ----
+  {
+    await open("长夜将尽");
+    // 与 highlight.ts 同一口径：译文节点不进原文长度
+    const srcLen = () => {
+      const root = document.querySelector(".reader-text");
+      if (!root) return 0;
+      const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+        acceptNode: (n) => {
+          let el = n.parentElement;
+          while (el) {
+            if (el.dataset?.inlineTranslation !== undefined) return NodeFilter.FILTER_REJECT;
+            el = el.parentElement;
+          }
+          return NodeFilter.FILTER_ACCEPT;
+        },
+      });
+      let n = 0;
+      for (let t = w.nextNode(); t; t = w.nextNode()) n += t.data.length;
+      return n;
+    };
+    const base = srcLen();
+    const toggle = document.querySelector('[aria-label="正文译文"]');
+    check("正文译文开关", !!toggle && toggle.querySelectorAll("button").length === 3);
+    if (toggle) {
+      const buttons = [...toggle.querySelectorAll("button")];
+      buttons[1].click();
+      await sleep(900);
+      const inline = document.querySelectorAll("[data-inline-translation]").length;
+      check("段内译文出现", inline >= 2, inline + " 段");
+      check("对照不改原文坐标", srcLen() === base, base + " -> " + srcLen());
+      buttons[2].click();
+      await sleep(700);
+      check(
+        "替换只藏原文不改坐标",
+        document.querySelectorAll("[data-inline-source]").length > 0 && srcLen() === base,
+      );
+      buttons[0].click();
+      await sleep(700);
+      check(
+        "切回原文清干净",
+        document.querySelectorAll("[data-inline-translation]").length === 0 && srcLen() === base,
+      );
+    }
+    await back();
+  }
+
   // ---- 标注：书签 + 划词高亮 ----
   const pick = (root, from, to) => {
     const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);

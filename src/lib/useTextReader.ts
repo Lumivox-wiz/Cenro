@@ -31,6 +31,9 @@ export function useTextReader({ book, prefs, onProgress }: Options) {
   const [scrollRatio, setScrollRatio] = useState(0);
   // 分页视口高度：工具栏显隐会改变正文让位，进而改变每页能放多少行
   const [viewportH, setViewportH] = useState(0);
+  // 正文里注入译文会改变列宽与页数，注入方要能主动要求重测一次
+  const [layoutToken, setLayoutToken] = useState(0);
+  const relayout = useCallback(() => setLayoutToken((n) => n + 1), []);
   // 换章进入方向：决定入场动效从哪一侧推进
   const [enterDir, setEnterDir] = useState<"next" | "prev">("next");
 
@@ -247,7 +250,7 @@ export function useTextReader({ book, prefs, onProgress }: Options) {
     } else {
       setPage((current) => Math.min(current, count - 1));
     }
-  }, [content, mode, pageWidth, prefs.readerFontSize, prefs.readerLineHeight, viewportH]);
+  }, [content, mode, pageWidth, prefs.readerFontSize, prefs.readerLineHeight, viewportH, layoutToken]);
 
   /*
    * 滚动模式：工具栏呼出 / 收起会改变正文区的上下让位，滚动容器的位置与高度
@@ -434,6 +437,8 @@ export function useTextReader({ book, prefs, onProgress }: Options) {
     content,
     mode,
     setMode,
+    /** 正文 DOM 被外部改动（内嵌译文）后调用，重测页数 */
+    relayout,
     chapters,
     chapterIndex,
     enterDir,

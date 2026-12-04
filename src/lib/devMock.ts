@@ -282,11 +282,14 @@ export function installDevMock(): void {
       "翻译服务返回 500。服务端出错了，看看推理服务的窗口里有没有报错。",
     ),
   ];
+  // 原文必须与假 EPUB ch1.xhtml 的前三个块逐字相同：
+  // 阅读器会校验原文再插译文，对不上就不插（防止书改过之后贴错段落）。
   const jobText = [
-    "雪在傍晚停了。站台上的灯一盏接一盏亮起来，把铁轨照成两条并行的银线。",
-    "她把信折好，塞进大衣内袋，指尖在袋口停了一会儿才松开。",
-    "列车进站时几乎没有声音，只有风被压到车底去的闷响。",
+    "第一章 夜车",
+    "雨从午后开始下，到傍晚已经把站台的铁皮顶敲出一层密密的白噪。他把伞收起来，抖了两下水，随手靠在长椅上——那把伞的骨架上还留着上一趟旅程的泥点。",
+    "广播里的女声第三次报错了站名1，没有人纠正它，也没有人下车。书摊老板从抽屉里摸出一本旧书，封皮被翻得起了毛边，书脊上用铅笔写着一个不属于任何人的名字。",
   ];
+  const jobTranslated = ["第一章 · 夜行列车", "雨从午后下到傍晚。他收起伞，靠在长椅上，伞骨上还沾着上一趟旅程的泥。", "广播把站名报错了三次，没人纠正，也没人下车。书摊老板翻出一本旧书，书脊上写着个陌生的名字。"];
 
   // 标签：内存里一份 Map，够侧栏与编辑弹窗走通
   const bookTags = new Map<string, string[]>();
@@ -377,9 +380,9 @@ export function installDevMock(): void {
       message: null,
     }),
     translation_job_text: () => [
-      { seq: 0, status: "completed", chapter_ref: "href:c3.xhtml", block_index: 0,
-        error_class: null, last_error: null, source: jobText, translated: jobText },
-      { seq: 1, status: "failed", chapter_ref: "href:c3.xhtml", block_index: 3,
+      { seq: 0, status: "completed", chapter_ref: "href:ch1.xhtml", block_index: 0,
+        error_class: null, last_error: null, source: jobText, translated: jobTranslated },
+      { seq: 1, status: "failed", chapter_ref: "href:ch1.xhtml", block_index: 3,
         error_class: "retryable",
         last_error: "翻译服务 90 秒没有响应（http://127.0.0.1:5001/v1/chat/completions）。",
         source: [], translated: [] },

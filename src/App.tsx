@@ -1588,6 +1588,7 @@ export default function App() {
             onProgress={handleProgress}
             onOpenSettings={() => setSettingsOpen(true)}
             onTranslateChapter={translateChapter}
+            onTranslationViewChange={(value) => setPrefs({ translationView: value })}
           />
         ) : (
           <ReaderShell
@@ -1597,6 +1598,7 @@ export default function App() {
             onProgress={handleProgress}
             onOpenSettings={() => setSettingsOpen(true)}
             onTranslateChapter={translateChapter}
+            onTranslationViewChange={(value) => setPrefs({ translationView: value })}
           />
         )}
     </div>
