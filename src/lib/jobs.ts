@@ -88,6 +88,14 @@ export interface NewChapterJob {
 /** 一批最多多少行。**必须与 `translate::CHUNK` 一致**，超了后端会直接拒。 */
 export const BATCH_ITEMS = 20;
 
+/**
+ * 单批字符预算。**必须与 `translate::CHUNK_CHARS` 一致**。
+ *
+ * 20 条长段落合起来可能有 4 万字，小上下文模型会整批失败；
+ * 3000 字给输入、输出与提示词都留了余量。**不拆单段**：块与译文一一对应。
+ */
+export const BATCH_CHARS = 3000;
+
 /** 把一章切成批次。空段（纯空白）丢掉，否则模型会回一个空串占位。 */
 export function toBatches(
   paragraphs: string[],
@@ -95,12 +103,23 @@ export function toBatches(
 ): { chapterRef: string; blockIndex: number; sourceText: string }[] {
   const items = paragraphs.map((p) => p.trim()).filter((p) => p.length > 0);
   const out: { chapterRef: string; blockIndex: number; sourceText: string }[] = [];
-  for (let i = 0; i < items.length; i += BATCH_ITEMS) {
+  let start = 0;
+  while (start < items.length) {
+    let end = start;
+    let chars = 0;
+    while (end < items.length && end - start < BATCH_ITEMS) {
+      const len = items[end].length;
+      // 首条无论多长都单独成批，绝不从中间切开
+      if (end > start && chars + len > BATCH_CHARS) break;
+      chars += len;
+      end += 1;
+    }
     out.push({
       chapterRef,
-      blockIndex: i,
-      sourceText: JSON.stringify(items.slice(i, i + BATCH_ITEMS)),
+      blockIndex: start,
+      sourceText: JSON.stringify(items.slice(start, end)),
     });
+    start = end;
   }
   return out;
 }

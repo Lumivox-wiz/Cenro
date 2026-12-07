@@ -404,13 +404,85 @@ pub fn comic_page_path(
     Ok(resolved.to_string_lossy().into_owned())
 }
 
-// ---------------- 单文件 HTML（富文本） ----------------
+// ---------------- 富文本（HTML / MD / DOCX / XLSX） ----------------
+
+/// 文件 mtime（秒）。取不到时按 0：此时缓存只在同一本书内命中，
+/// 文件真不在了，后面的读取会直接报错。
+fn file_mtime(path: &Path) -> i64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// 把一种富文本格式转成 HTML。章节只是这份 HTML 的字节区间，
+/// 所以缓存 HTML 就等于缓存了全部章节的正文。
+fn load_rich(format: BookFormat, path: &Path) -> Result<(String, String)> {
+    match format {
+        BookFormat::Html => {
+            let bytes = std::fs::read(path)?;
+            let (html, encoding) = crate::util::decode_text(&bytes);
+            Ok((html, encoding.to_string()))
+        }
+        BookFormat::Markdown => {
+            let bytes = std::fs::read(path)?;
+            let (src, encoding) = crate::util::decode_text(&bytes);
+            Ok((crate::md::to_html(&src), encoding.to_string()))
+        }
+        BookFormat::Docx => Ok((crate::docx::to_html(path)?, "utf-8".to_string())),
+        BookFormat::Xlsx => Ok((crate::xlsx::to_html(path)?, "utf-8".to_string())),
+        _ => Err(AppError::Other("这个格式不是富文本".into())),
+    }
+}
+
+/// 取（或重建）这本书的富文本缓存。键是「书 + 文件 mtime」：
+/// 文件被替换却没重新扫描时，mtime 变了就重新转换。
+fn rich_html(state: &AppState, book: &Book) -> Result<std::sync::Arc<crate::CachedHtml>> {
+    let mtime = file_mtime(Path::new(&book.path));
+    let mut cache = state
+        .html_cache
+        .lock()
+        .map_err(|_| AppError::Other("富文本缓存不可用".into()))?;
+    let fresh = cache
+        .as_ref()
+        .map(|c| c.book_id == book.id && c.mtime == mtime)
+        .unwrap_or(false);
+    if !fresh {
+        let (html, encoding) = load_rich(book.format, Path::new(&book.path))?;
+        *cache = Some(std::sync::Arc::new(crate::CachedHtml {
+            book_id: book.id.clone(),
+            mtime,
+            html,
+            encoding,
+        }));
+    }
+    cache
+        .as_ref()
+        .map(std::sync::Arc::clone)
+        .ok_or_else(|| AppError::Other("富文本缓存为空".into()))
+}
+
+/// 删书 / 重新定位后丢掉这本书的缓存，避免继续用旧内容。
+fn drop_html_cache(state: &AppState, id: &str) {
+    if let Ok(mut cache) = state.html_cache.lock() {
+        if cache
+            .as_ref()
+            .map(|c| c.book_id == id)
+            .unwrap_or(false)
+        {
+            *cache = None;
+        }
+    }
+}
 
 /// 打开 HTML：按标题切章，返回章节区间。内容仍是原始 HTML，由前端清理后渲染。
 #[tauri::command]
 pub fn open_html_book(state: State<'_, AppState>, id: String) -> Result<TextBook> {
-    let path = book_path(&state, &id)?;
-    crate::html::open(Path::new(&path))
+    let book = visible_book(&state, &id)?;
+    let cache = rich_html(&state, &book)?;
+    Ok(crate::html::book_from_html(&cache.html, &cache.encoding))
 }
 
 /// 取某一章的 HTML 片段。
@@ -421,8 +493,9 @@ pub fn read_html_chapter(
     start: usize,
     end: usize,
 ) -> Result<String> {
-    let path = book_path(&state, &id)?;
-    crate::html::chapter(Path::new(&path), start, end)
+    let book = visible_book(&state, &id)?;
+    let cache = rich_html(&state, &book)?;
+    Ok(crate::html::slice_html(&cache.html, start, end))
 }
 
 // ---------------- Markdown（富文本） ----------------
@@ -430,8 +503,9 @@ pub fn read_html_chapter(
 /// 打开 Markdown：转成 HTML 后按标题切章，前端复用 HTML 的渲染与清理。
 #[tauri::command]
 pub fn open_md_book(state: State<'_, AppState>, id: String) -> Result<TextBook> {
-    let path = book_path(&state, &id)?;
-    crate::md::open_html(Path::new(&path))
+    let book = visible_book(&state, &id)?;
+    let cache = rich_html(&state, &book)?;
+    Ok(crate::md::book_from_html(&cache.html, &cache.encoding))
 }
 
 /// 取某一章的 HTML 片段。
@@ -442,8 +516,9 @@ pub fn read_md_chapter(
     start: usize,
     end: usize,
 ) -> Result<String> {
-    let path = book_path(&state, &id)?;
-    crate::md::chapter_html(Path::new(&path), start, end)
+    let book = visible_book(&state, &id)?;
+    let cache = rich_html(&state, &book)?;
+    Ok(crate::html::slice_html(&cache.html, start, end))
 }
 
 // ---------------- DOCX / XLSX（富文本） ----------------
@@ -451,9 +526,9 @@ pub fn read_md_chapter(
 /// Word：转 HTML 后按标题切章（无标题则整篇一章）。
 #[tauri::command]
 pub fn open_docx_book(state: State<'_, AppState>, id: String) -> Result<TextBook> {
-    let path = book_path(&state, &id)?;
-    let html = crate::docx::to_html(Path::new(&path))?;
-    Ok(crate::html::book_from_html(&html, "utf-8"))
+    let book = visible_book(&state, &id)?;
+    let cache = rich_html(&state, &book)?;
+    Ok(crate::html::book_from_html(&cache.html, "utf-8"))
 }
 
 #[tauri::command]
@@ -463,17 +538,17 @@ pub fn read_docx_chapter(
     start: usize,
     end: usize,
 ) -> Result<String> {
-    let path = book_path(&state, &id)?;
-    let html = crate::docx::to_html(Path::new(&path))?;
-    Ok(crate::html::slice_html(&html, start, end))
+    let book = visible_book(&state, &id)?;
+    let cache = rich_html(&state, &book)?;
+    Ok(crate::html::slice_html(&cache.html, start, end))
 }
 
 /// Excel：每张工作表一章，表格原样保留。
 #[tauri::command]
 pub fn open_xlsx_book(state: State<'_, AppState>, id: String) -> Result<TextBook> {
-    let path = book_path(&state, &id)?;
-    let html = crate::xlsx::to_html(Path::new(&path))?;
-    Ok(crate::html::book_from_html(&html, "utf-8"))
+    let book = visible_book(&state, &id)?;
+    let cache = rich_html(&state, &book)?;
+    Ok(crate::html::book_from_html(&cache.html, "utf-8"))
 }
 
 #[tauri::command]
@@ -483,9 +558,9 @@ pub fn read_xlsx_chapter(
     start: usize,
     end: usize,
 ) -> Result<String> {
-    let path = book_path(&state, &id)?;
-    let html = crate::xlsx::to_html(Path::new(&path))?;
-    Ok(crate::html::slice_html(&html, start, end))
+    let book = visible_book(&state, &id)?;
+    let cache = rich_html(&state, &book)?;
+    Ok(crate::html::slice_html(&cache.html, start, end))
 }
 
 // ---------------- OFD ----------------
@@ -672,6 +747,9 @@ pub fn remove_book(
         }
     }
 
+    // 文件可能已经进回收站：缓存里的正文不再可信
+    drop_html_cache(&state, &id);
+
     let deleted = {
         let conn = lock_conn(&state)?;
         purge_book_record(&conn, &id)
@@ -772,6 +850,7 @@ pub fn relocate_book(state: State<'_, AppState>, id: String, path: String) -> Re
         book_type,
         format,
     )?;
+    drop_html_cache(&state, &id);
 
     db::get_book(&conn, &id)?
         .ok_or_else(|| AppError::Other("重新定位后记录消失，请重新扫描书库".into()))
@@ -1537,19 +1616,41 @@ pub struct ExportBooksReport {
 }
 
 /// 把选中的书**复制**一份到目标目录。原文件不动——这是「导出」，不是「导出并删除」。
+///
+/// 复制是重 IO（一本漫画可能几百 MB），放阻塞线程池；数据库锁只包住
+/// 「查出路径」，复制全过程不持锁，书架与进度保存不必排队。
 #[tauri::command]
-pub fn export_books(
-    state: State<'_, AppState>,
+pub async fn export_books(
+    app: AppHandle,
     ids: Vec<String>,
     dir: String,
 ) -> Result<ExportBooksReport> {
-    let target = std::path::Path::new(&dir);
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        export_books_blocking(&state, &ids, &dir)
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("导出任务异常：{e}")))?
+}
+
+fn export_books_blocking(
+    state: &AppState,
+    ids: &[String],
+    dir: &str,
+) -> Result<ExportBooksReport> {
+    let target = std::path::Path::new(dir);
     if !target.is_dir() {
         return Err(AppError::Other("目标目录不存在".into()));
     }
 
-    let conn = lock_conn(&state)?;
-    let report = export_into(&conn, &ids, target)?;
+    let mut report = empty_export_report(ids.len());
+    // 锁内只做查询：把路径与书名取出来就放锁
+    let plan = {
+        let conn = lock_conn(state)?;
+        plan_export(&conn, ids, &mut report)?
+    };
+    copy_plan(&plan, target, &mut report);
+
     crate::logging::info(
         "export",
         format!(
@@ -1563,35 +1664,41 @@ pub fn export_books(
     Ok(report)
 }
 
-/// 复制循环。抽出来是为了脱离 Tauri `State` 做单测——
-/// 「文件不在本地要单独报」「同名要改名而不是覆盖」这两条都得真跑文件系统。
-fn export_into(
-    conn: &rusqlite::Connection,
-    ids: &[String],
-    target: &std::path::Path,
-) -> Result<ExportBooksReport> {
-    let mut report = ExportBooksReport {
+fn empty_export_report(total: usize) -> ExportBooksReport {
+    ExportBooksReport {
         copied: 0,
         renamed: 0,
         missing: Vec::new(),
         failed: Vec::new(),
         blocked: 0,
-        total: ids.len(),
-    };
+        total,
+    }
+}
 
+/// 锁内只查库：返回「书名 + 源路径」清单，隐私书在此拦下。
+fn plan_export(
+    conn: &rusqlite::Connection,
+    ids: &[String],
+    report: &mut ExportBooksReport,
+) -> Result<Vec<(String, String)>> {
+    let mut plan = Vec::with_capacity(ids.len());
     for id in ids {
         // 隐私守卫：公开书架上的批量导出不该成为绕过「隐私书不可见」的出口
-        let book = match db::get_book(conn, id)? {
-            Some(book) if !book.private => book,
-            _ => {
-                report.blocked += 1;
-                continue;
-            }
-        };
+        match db::get_book(conn, id)? {
+            Some(book) if !book.private => plan.push((book.title, book.path)),
+            _ => report.blocked += 1,
+        }
+    }
+    Ok(plan)
+}
 
-        let source = std::path::Path::new(&book.path);
+/// 锁外复制。抽出来是为了脱离 Tauri `State` 做单测——
+/// 「文件不在本地要单独报」「同名要改名而不是覆盖」这两条都得真跑文件系统。
+fn copy_plan(plan: &[(String, String)], target: &std::path::Path, report: &mut ExportBooksReport) {
+    for (title, path) in plan {
+        let source = std::path::Path::new(path);
         if !source.is_file() {
-            report.missing.push(book.title.clone());
+            report.missing.push(title.clone());
             continue;
         }
 
@@ -1604,10 +1711,21 @@ fn export_into(
                     report.renamed += 1;
                 }
             }
-            Err(_) => report.failed.push(book.title.clone()),
+            Err(_) => report.failed.push(title.clone()),
         }
     }
+}
 
+/// 单测入口：不分段，查询与复制一起做（测试里没有并发的必要）。
+#[cfg(test)]
+fn export_into(
+    conn: &rusqlite::Connection,
+    ids: &[String],
+    target: &std::path::Path,
+) -> Result<ExportBooksReport> {
+    let mut report = empty_export_report(ids.len());
+    let plan = plan_export(conn, ids, &mut report)?;
+    copy_plan(&plan, target, &mut report);
     Ok(report)
 }
 
@@ -1669,27 +1787,15 @@ pub fn search_book(
     }
     let path = Path::new(&book.path);
 
-    // HTML 族：阅读器拿到的就是这串 HTML，章节偏移也基于它
+    // HTML 族：阅读器拿到的就是这串 HTML，章节偏移也基于它。
+    // 与阅读链路共用同一份缓存，不再为了搜一次书重解压整本 DOCX / XLSX。
     if matches!(
         book.format,
         BookFormat::Html | BookFormat::Markdown | BookFormat::Docx | BookFormat::Xlsx
     ) {
-        let html = match book.format {
-            BookFormat::Html => {
-                let bytes = std::fs::read(path)?;
-                crate::util::decode_text(&bytes).0
-            }
-            // 与 md::open_html 同一条路径：解码 → 转 HTML，偏移才能对上章节
-            BookFormat::Markdown => {
-                let bytes = std::fs::read(path)?;
-                let (src, _) = crate::util::decode_text(&bytes);
-                crate::md::to_html(&src)
-            }
-            BookFormat::Docx => crate::docx::to_html(path)?,
-            _ => crate::xlsx::to_html(path)?,
-        };
-        let meta = crate::html::book_from_html(&html, "utf-8");
-        let plain = crate::search::strip_tags_keep_offsets(&html);
+        let cache = rich_html(&state, &book)?;
+        let meta = crate::html::book_from_html(&cache.html, "utf-8");
+        let plain = crate::search::strip_tags_keep_offsets(&cache.html);
         return Ok(crate::search::search_text(
             &plain,
             &query,
@@ -1720,13 +1826,15 @@ pub fn search_book(
 
     if book.format == BookFormat::Epub {
         let meta = crate::epub::open(path)?;
+        // 归档只打开一次：逐章重开要反复解析 ZIP 中央目录，章一多就是秒级浪费
+        let mut archive = crate::epub::open_archive(path)?;
         let mut hits: Vec<SearchHit> = Vec::new();
         // 逐章扫：命中够了就停，避免整本书全解压
         for (index, chapter) in meta.chapters.iter().enumerate() {
             if hits.len() >= SEARCH_LIMIT {
                 break;
             }
-            let Ok(html) = crate::epub::chapter(path, &chapter.href) else {
+            let Ok(html) = crate::epub::chapter_from(&mut archive, &chapter.href) else {
                 // 单章解不出来不影响其余章节
                 continue;
             };
@@ -1881,6 +1989,9 @@ pub fn privacy_lock(state: State<'_, AppState>) -> Result<()> {
     if let Ok(mut cache) = state.text_cache.lock() {
         *cache = None;
     }
+    if let Ok(mut cache) = state.html_cache.lock() {
+        *cache = None;
+    }
     Ok(())
 }
 
@@ -1914,6 +2025,9 @@ pub fn privacy_disable(state: State<'_, AppState>, pin: String) -> Result<()> {
         session.reset_failures();
     }
     if let Ok(mut cache) = state.text_cache.lock() {
+        *cache = None;
+    }
+    if let Ok(mut cache) = state.html_cache.lock() {
         *cache = None;
     }
     Ok(())
@@ -2196,9 +2310,10 @@ pub fn delete_translation_job(
 pub fn translation_job_text(
     state: State<'_, AppState>,
     id: String,
+    since_seq: Option<i64>,
 ) -> Result<Vec<crate::jobs::BatchText>> {
     let conn = lock_conn(&state)?;
-    crate::jobs::job_text(&conn, &id)
+    crate::jobs::job_text(&conn, &id, since_seq)
 }
 
 /// worker 健康状态。
@@ -2344,6 +2459,82 @@ mod export_books_tests {
         assert_eq!(report.copied, 1);
         assert_eq!(report.missing, vec!["a".to_string()]);
         assert!(out.join("b.txt").is_file());
+    }
+}
+
+#[cfg(test)]
+mod rich_html_cache_tests {
+    use super::*;
+    use crate::models::{BookStatus, CoverState};
+    use std::sync::{Arc, Mutex};
+
+    fn fixture() -> (AppState, Book, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("cenro-html-cache-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("book.html");
+        std::fs::write(&path, "<h1>第一章</h1><p>甲</p><h1>第二章</h1><p>乙</p>").unwrap();
+
+        let conn = db::open(&dir.join("test.db")).unwrap();
+        db::init(&conn).unwrap();
+
+        let state = AppState {
+            db: Arc::new(Mutex::new(conn)),
+            cover_dir: dir.join("covers"),
+            text_cache: Mutex::new(None),
+            html_cache: Mutex::new(None),
+            comic_cache: dir.join("comic"),
+            epub_cache: dir.join("epub"),
+            data_dir: dir.clone(),
+            backup_dir: dir.join("backups"),
+            startup_book: Mutex::new(None),
+            ocr: crate::ocr::Ocr::new(),
+            privacy: Mutex::new(crate::privacy::Session::default()),
+            privacy_config: Mutex::new(crate::privacy::PrivacyConfig::default()),
+            jobs: Arc::new(crate::jobs::JobRuntime::new()),
+        };
+
+        let book = Book {
+            id: "b1".into(),
+            book_type: BookType::Doc,
+            format: BookFormat::Html,
+            path: path.to_string_lossy().into_owned(),
+            size: 0,
+            mtime: 0,
+            title: "测试".into(),
+            author: None,
+            cover_path: None,
+            cover_state: CoverState::Pending,
+            meta_locked: false,
+            status: BookStatus::Ok,
+            private: false,
+            missing: false,
+            progress: None,
+            metadata: None,
+            added_at: 0,
+            last_read_at: None,
+        };
+        (state, book, dir)
+    }
+
+    #[test]
+    fn reuses_converted_html_until_mtime_changes() {
+        let (state, book, dir) = fixture();
+        let first = rich_html(&state, &book).unwrap();
+        let second = rich_html(&state, &book).unwrap();
+        assert!(Arc::ptr_eq(&first, &second), "同一文件应命中缓存");
+
+        std::fs::write(&book.path, "<h1>改过</h1><p>新内容</p>").unwrap();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&book.path)
+            .unwrap();
+        file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+            .unwrap();
+
+        let third = rich_html(&state, &book).unwrap();
+        assert!(!Arc::ptr_eq(&first, &third), "mtime 变了必须重新转换");
+        assert!(third.html.contains("新内容"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
@@ -2773,7 +2964,7 @@ fn bilingual_snapshot(conn: &rusqlite::Connection, job_id: &str) -> Result<Bilin
 
     let mut batches = Vec::new();
     for id in &job_ids {
-        for b in crate::jobs::job_text(conn, id)? {
+        for b in crate::jobs::job_text(conn, id, None)? {
             if b.status != "completed" {
                 continue;
             }
@@ -3363,6 +3554,7 @@ mod text_cache_privacy_tests {
             db: Arc::new(Mutex::new(conn)),
             cover_dir: dir.join("covers"),
             text_cache: Mutex::new(None),
+            html_cache: Mutex::new(None),
             comic_cache: dir.join("comic"),
             epub_cache: dir.join("epub"),
             data_dir: dir.clone(),

@@ -38,6 +38,34 @@ pub const PROMPT_VERSION: i64 = 2;
 /// `jobs::validate_new_batches` 用它做上限校验。
 pub const CHUNK: usize = 20;
 
+/// 单次请求的字符预算。与前端 `jobs.ts` 的 `BATCH_CHARS` 保持一致。
+///
+/// 20 条长段落合起来可能有 4 万字，直接塞给 8k 上下文的本地模型会整批失败；
+/// 3000 字给输入、输出与提示词都留了余量。**不拆单条**：块与译文一一对应，
+/// 拆一段就会让后面的译文整体错位。
+pub const CHUNK_CHARS: usize = 3000;
+
+/// 按「条数 ≤ CHUNK、累计字符 ≤ CHUNK_CHARS」切批；单条超预算时独占一批。
+fn chunk_ranges(texts: &[String]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < texts.len() {
+        let mut end = start;
+        let mut chars = 0;
+        while end < texts.len() && end - start < CHUNK {
+            let len = texts[end].chars().count();
+            if end > start && chars + len > CHUNK_CHARS {
+                break;
+            }
+            chars += len;
+            end += 1;
+        }
+        out.push((start, end));
+        start = end;
+    }
+    out
+}
+
 /// 内容场景。决定「译文的形体」——短句还是成段，这一层改不了风格。
 ///
 /// 缺省是 `Prose` 而不是 `Bubble`：漏传时宁可让正文按段落翻，
@@ -765,7 +793,8 @@ pub fn translate_strict(
     let mut out = Vec::with_capacity(texts.len());
     let mut batches = 0;
 
-    for chunk in texts.chunks(CHUNK) {
+    for (start, end) in chunk_ranges(texts) {
+        let chunk = &texts[start..end];
         batches += 1;
         let prompt = build_prompt(chunk, &cfg.target, cfg.kind, cfg.mode);
         let raw = post_classified(cfg, &prompt)?;
@@ -1047,6 +1076,25 @@ mod tests {
     fn truncates_extra_items() {
         let got = parse_lines(r#"["a","b","c"]"#, 2);
         assert_eq!(got, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn chunks_by_item_cap() {
+        let texts = vec!["a".to_string(); 45];
+        assert_eq!(chunk_ranges(&texts), vec![(0, 20), (20, 40), (40, 45)]);
+    }
+
+    #[test]
+    fn chunks_by_char_budget_without_splitting_items() {
+        let texts = vec!["字".repeat(1200); 5];
+        // 两条 2400 字放得下，第三条会超 3000
+        assert_eq!(chunk_ranges(&texts), vec![(0, 2), (2, 4), (4, 5)]);
+    }
+
+    #[test]
+    fn oversized_single_item_goes_alone() {
+        let texts = vec!["长".repeat(10_000), "短".into()];
+        assert_eq!(chunk_ranges(&texts), vec![(0, 1), (1, 2)]);
     }
 
     fn cfg(endpoint: &str) -> TranslateConfig {

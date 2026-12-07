@@ -13,7 +13,8 @@ import { isInTranslation, sourceTextSpans } from "./highlight";
  * DOM 文本还在、下标不变，只是看不见。这样开/关译文都不影响已有划线。
  *
  * 块的身份沿用创建翻译任务时的同一套规则：
- * EPUB 是 `href:<href>` + 过滤后的块序号，TXT 是 `txt:<章号>` + 非空段序号。
+ * EPUB 是 `href:<href>` + 过滤后的块序号，TXT 是 `txt:<章号>` + 非空段序号，
+ * HTML 族（HTML / MD / DOCX / XLSX）是 `html:<章序号>` + 过滤后的块序号。
  * 不对原文做模糊重定位：对不上就不插，绝不插到错误的段落里。
  */
 
@@ -30,28 +31,41 @@ function normalizeSpace(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
-/** 与 EpubViewer.translateChapter 共用，改一处必须同步另一处 */
-export const EPUB_BLOCK_SELECTOR =
+/** EPUB 的块规则：不能改，已有任务的块序号按它算 */
+export const CONTENT_BLOCK_SELECTOR =
   "p, li, blockquote, dd, dt, figcaption, pre, h1, h2, h3, h4, h5, h6";
 
-/** 把一条任务的批次汇成章内索引。译文为空的批次不进索引。 */
-export function indexTranslations(batches: JobBatchText[]): TranslationIndex {
-  const index: TranslationIndex = new Map();
+/**
+ * HTML 族的块规则在 EPUB 基础上加上表格单元格。
+ * XLSX 的正文全在 `td` 里，不把单元格算成块，整张表就没有可翻译的段落。
+ */
+const HTML_BLOCK_SELECTOR = `${CONTENT_BLOCK_SELECTOR}, td, th`;
+
+/**
+ * 把批次汇成章内索引。译文为空的批次不进索引。
+ *
+ * `base` 用于增量刷新：只拷贝被本次批次改到的章，其余章共用，
+ * 避免整条链路每 1.5 秒深拷贝一次整本书的译文。
+ */
+export function indexTranslations(
+  batches: JobBatchText[],
+  base: TranslationIndex | null = null,
+): TranslationIndex {
+  const index: TranslationIndex = new Map(base ?? []);
   for (const batch of batches) {
     if (!batch.chapter_ref || batch.block_index == null) continue;
-    let blocks = index.get(batch.chapter_ref);
-    if (!blocks) {
-      blocks = new Map();
-      index.set(batch.chapter_ref, blocks);
-    }
+    const chapterRef = batch.chapter_ref;
+    const existing = index.get(chapterRef);
+    const blocks = existing ? new Map(existing) : new Map<number, TranslationBlock>();
     batch.translated.forEach((text, i) => {
       if (text.trim()) {
-        blocks!.set(batch.block_index! + i, {
+        blocks.set(batch.block_index! + i, {
           source: batch.source[i] ?? "",
           translated: text,
         });
       }
     });
+    index.set(chapterRef, blocks);
   }
   return index;
 }
@@ -83,10 +97,15 @@ function hideSource(node: Text) {
   wrap.appendChild(node);
 }
 
-/** EPUB：过滤规则与提交翻译任务时逐字一致，序号才对得上。 */
-function epubBlocks(root: Element): HTMLElement[] {
+/**
+ * 正文块：EPUB 与 HTML 族共用。过滤规则与提交翻译任务时逐字一致，序号才对得上。
+ *
+ * 接受 `ParentNode`：提取时传 `Document`（刚解析的干净 HTML），
+ * 注入时传渲染后的根元素，两边看到的是同一组块。
+ */
+function collectBlocks(root: ParentNode, selector: string): HTMLElement[] {
   const out: HTMLElement[] = [];
-  root.querySelectorAll<HTMLElement>(EPUB_BLOCK_SELECTOR).forEach((el) => {
+  root.querySelectorAll<HTMLElement>(selector).forEach((el) => {
     if (el.parentElement?.closest("li, blockquote")) return;
     const text = (el.textContent ?? "").replace(/\s+/g, " ").trim();
     if (text) out.push(el);
@@ -94,12 +113,22 @@ function epubBlocks(root: Element): HTMLElement[] {
   return out;
 }
 
-function injectEpub(
+export function contentBlocks(root: ParentNode): HTMLElement[] {
+  return collectBlocks(root, CONTENT_BLOCK_SELECTOR);
+}
+
+/** HTML 族（HTML / MD / DOCX / XLSX）：表格单元格也是独立的一段 */
+export function htmlBlocks(root: ParentNode): HTMLElement[] {
+  return collectBlocks(root, HTML_BLOCK_SELECTOR);
+}
+
+function injectBlocks(
   root: Element,
   blocks: Map<number, TranslationBlock>,
   view: Exclude<TranslationView, "off">,
+  selector: string,
 ) {
-  epubBlocks(root).forEach((block, i) => {
+  collectBlocks(root, selector).forEach((block, i) => {
     const item = blocks.get(i);
     if (!item) return;
     // 原文变了就不插。模糊重定位会把译文贴到别的段落上，宁可这一段没有译文。
@@ -184,12 +213,17 @@ export function applyInlineTranslation(
   chapterRef: string | null,
   index: TranslationIndex | null,
   view: TranslationView,
-  kind: "epub" | "txt",
+  kind: "epub" | "txt" | "html",
 ) {
   stripInline(root);
   if (view === "off" || !chapterRef || !index) return;
   const blocks = index.get(chapterRef);
   if (!blocks || blocks.size === 0) return;
-  if (kind === "epub") injectEpub(root, blocks, view);
-  else injectTxt(root, blocks, view);
+  if (kind === "txt") {
+    injectTxt(root, blocks, view);
+    return;
+  }
+  // HTML 族多认表格单元格；EPUB 保持旧选择器，已有任务的块序号不动
+  const selector = kind === "html" ? HTML_BLOCK_SELECTOR : CONTENT_BLOCK_SELECTOR;
+  injectBlocks(root, blocks, view, selector);
 }

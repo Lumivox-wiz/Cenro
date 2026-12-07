@@ -505,8 +505,9 @@ export const jobApi = {
     invoke<JobSummary>("act_on_translation_job", { id, action }),
   remove: (id: string) => invoke<JobDeleteOutcome>("delete_translation_job", { id }),
   worker: () => invoke<WorkerStatus>("get_translation_worker_status"),
-  /** 逐批原文与译文。只在打开「读译文」时调，不要放进列表刷新里 */
-  text: (id: string) => invoke<JobBatchText[]>("translation_job_text", { id }),
+  /** 逐批原文与译文。`sinceSeq` 只取序号更大的批次，正文内嵌译文按增量刷新 */
+  text: (id: string, sinceSeq?: number) =>
+    invoke<JobBatchText[]>("translation_job_text", { id, sinceSeq }),
   /** 把这本书所有任务里译完的批次汇成一本双语 EPUB，写到用户挑的目录 */
   exportBilingual: (jobId: string, dir: string) =>
     invoke<BilingualExportReport>("export_bilingual_epub", { jobId, dir }),

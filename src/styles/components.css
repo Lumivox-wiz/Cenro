@@ -810,6 +810,13 @@
   min-width: 0;
 }
 
+/* 大书库首屏只渲染前 N 本；滚到底自动续载，按钮本身也可键盘触发 */
+.shelf-more {
+  display: flex;
+  justify-content: center;
+  padding: var(--sp-5) 0 var(--sp-6);
+}
+
 .book-card {
   position: relative;
   display: flex;

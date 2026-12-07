@@ -95,6 +95,16 @@ await sleep(2500);
 /* 页面里跑的一段：全部断言都在这里，宿主只负责收发 */
 const SCRIPT = String.raw`(async () => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  /** 轮询等待页面就绪：固定 sleep 在机器忙时会把「还没加载完」误判成失败 */
+  const waitFor = async (fn, ms = 8000) => {
+    const t0 = Date.now();
+    while (Date.now() - t0 < ms) {
+      const v = fn();
+      if (v) return v;
+      await sleep(80);
+    }
+    return null;
+  };
   const out = [];
   const check = (name, ok, detail) => out.push({ name, ok: !!ok, detail: detail ?? "" });
 
@@ -104,10 +114,24 @@ const SCRIPT = String.raw`(async () => {
     await sleep(700);
   };
   const open = async (title) => {
-    const card = [...document.querySelectorAll(".book-card")].find((el) => (el.textContent || "").includes(title));
+    const card = await waitFor(
+      () => [...document.querySelectorAll(".book-card")].find((el) => (el.textContent || "").includes(title)),
+      4000,
+    );
     if (!card) return null;
     card.querySelector(".card-target").click();
-    await sleep(1500);
+    await waitFor(() => document.querySelector(".reader-shell"), 4000);
+    // 正文 / 画布 / 图片任一就绪即可：不同格式的加载路径不同（PDF 还要等文本层）
+    await waitFor(() => {
+      const shell = document.querySelector(".reader-shell");
+      if (!shell) return false;
+      const chars = document.querySelector(".reader-text")?.textContent?.length ?? 0;
+      if (chars > 0) return true;
+      if (shell.querySelector("canvas")) return true;
+      if (shell.querySelector("svg")) return true;
+      return [...shell.querySelectorAll("img")].some((i) => i.naturalWidth > 0);
+    }, 8000);
+    await sleep(300);
     const shell = document.querySelector(".reader-shell");
     return {
       shell,
@@ -173,22 +197,62 @@ const SCRIPT = String.raw`(async () => {
     if (toggle) {
       const buttons = [...toggle.querySelectorAll("button")];
       buttons[1].click();
-      await sleep(900);
+      await waitFor(() => document.querySelectorAll("[data-inline-translation]").length >= 2, 4000);
       const inline = document.querySelectorAll("[data-inline-translation]").length;
       check("段内译文出现", inline >= 2, inline + " 段");
       check("对照不改原文坐标", srcLen() === base, base + " -> " + srcLen());
       buttons[2].click();
-      await sleep(700);
+      await waitFor(() => document.querySelectorAll("[data-inline-source]").length > 0, 4000);
       check(
         "替换只藏原文不改坐标",
         document.querySelectorAll("[data-inline-source]").length > 0 && srcLen() === base,
       );
       buttons[0].click();
-      await sleep(700);
+      await waitFor(() => document.querySelectorAll("[data-inline-translation]").length === 0, 3000);
       check(
         "切回原文清干净",
         document.querySelectorAll("[data-inline-translation]").length === 0 && srcLen() === base,
       );
+    }
+    await back();
+  }
+
+  // ---- HTML 族（MD）：翻译入口 + 正文内嵌（与 EPUB 共用同一套块规则） ----
+  {
+    await open("无名手记");
+    const entry = document.querySelector('.reader-topbar button[aria-label="翻译本章"]');
+    check("HTML 族翻译入口", !!entry, entry ? "" : "找不到翻译按钮");
+    const toggle = document.querySelector('[aria-label="正文译文"]');
+    if (toggle) {
+      const buttons = [...toggle.querySelectorAll("button")];
+      buttons[1].click();
+      await waitFor(() => document.querySelectorAll("[data-inline-translation]").length >= 2, 4000);
+      const inline = document.querySelectorAll("[data-inline-translation]").length;
+      check("HTML 族段内译文", inline >= 2, inline + " 段");
+      buttons[0].click();
+      await waitFor(() => document.querySelectorAll("[data-inline-translation]").length === 0, 3000);
+    } else {
+      check("HTML 族段内译文", false, "没有译文开关");
+    }
+    await back();
+  }
+
+  // ---- DOCX（分页模式）：翻译入口 + 段内译文（表格单元格也算块） ----
+  {
+    await open("夜航船·校注本");
+    const entry = document.querySelector('.reader-topbar button[aria-label="翻译本章"]');
+    check("DOCX 翻译入口", !!entry, entry ? "" : "找不到翻译按钮");
+    const toggle = document.querySelector('[aria-label="正文译文"]');
+    if (toggle) {
+      const buttons = [...toggle.querySelectorAll("button")];
+      buttons[1].click();
+      await waitFor(() => document.querySelectorAll("[data-inline-translation]").length >= 2, 4000);
+      const inline = document.querySelectorAll("[data-inline-translation]").length;
+      check("DOCX 段内译文（含表格）", inline >= 2, inline + " 段");
+      buttons[0].click();
+      await waitFor(() => document.querySelectorAll("[data-inline-translation]").length === 0, 3000);
+    } else {
+      check("DOCX 段内译文（含表格）", false, "没有译文开关");
     }
     await back();
   }
@@ -218,14 +282,19 @@ const SCRIPT = String.raw`(async () => {
 
   document.querySelector('.toc .drawer-head button[aria-label="关闭"]')?.click();
   await sleep(400);
-  const root = document.querySelector(".reader-text");
-  const sel = window.getSelection();
-  sel.removeAllRanges();
-  sel.addRange(pick(root, 100, 160));
-  document.dispatchEvent(new Event("selectionchange"));
-  await sleep(400);
-  [...document.querySelectorAll(".sel-bar .sel-btn")].find((b) => b.textContent.includes("高亮"))?.click();
-  await sleep(900);
+  const root = await waitFor(() => {
+    const el = document.querySelector(".reader-text");
+    return el && (el.textContent || "").length > 160 ? el : null;
+  }, 6000);
+  if (root) {
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(pick(root, 100, 160));
+    document.dispatchEvent(new Event("selectionchange"));
+    await waitFor(() => document.querySelector(".sel-bar .sel-btn"), 2000);
+    [...document.querySelectorAll(".sel-bar .sel-btn")].find((b) => b.textContent.includes("高亮"))?.click();
+    await waitFor(() => document.querySelector("mark[data-hl]"), 4000);
+  }
 
   document.querySelector('.reader-topbar button[aria-label="标注"]')?.click();
   await sleep(900);
@@ -243,7 +312,7 @@ const SCRIPT = String.raw`(async () => {
 
   // ---- PDF 标注：选中文本层的一段字，划一条线 ----
   await open("建筑十书");
-  const pdfSpan = document.querySelector(".pdf-text-layer span");
+  const pdfSpan = await waitFor(() => document.querySelector(".pdf-text-layer span"), 8000);
   if (pdfSpan && pdfSpan.firstChild) {
     const range = document.createRange();
     range.setStart(pdfSpan.firstChild, 0);
@@ -371,6 +440,49 @@ const SCRIPT = String.raw`(async () => {
   return out;
 })()`;
 
+/* 大书库分页：`?shelf=600` 由 devMock 造书，单独一段脚本核对首屏与加载更多 */
+const PAGING_SCRIPT = String.raw`(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const waitFor = async (fn, ms = 8000) => {
+    const t0 = Date.now();
+    while (Date.now() - t0 < ms) {
+      const v = fn();
+      if (v) return v;
+      await sleep(80);
+    }
+    return null;
+  };
+  const out = [];
+  const check = (name, ok, detail) => out.push({ name, ok: !!ok, detail: detail ?? "" });
+
+  await waitFor(() => document.querySelector(".shelf-grid .book-card"), 8000);
+  const first = document.querySelectorAll(".shelf-grid .book-card").length;
+  check("大库首屏分页", first === 300, first + " 张");
+  const more = document.querySelector(".shelf-more button");
+  check("加载更多入口", !!more, more ? more.textContent.trim() : "没有按钮");
+  if (more) {
+    more.click();
+    await waitFor(() => document.querySelectorAll(".shelf-grid .book-card").length > 300, 4000);
+    const second = document.querySelectorAll(".shelf-grid .book-card").length;
+    check("加载更多生效", second === 600, second + " 张");
+  }
+  return out;
+})()`;
+
+// 先开 600 本的假书架核对分页，再回默认书架跑主脚本
+const pagingUrl = new URL(URL_BASE);
+pagingUrl.searchParams.set("shelf", "600");
+await send("Page.navigate", { url: pagingUrl.toString() });
+await sleep(2500);
+let pagingRows = [];
+try {
+  pagingRows = await evaluate(PAGING_SCRIPT);
+} catch (e) {
+  pagingRows = [{ name: "大库分页", ok: false, detail: String(e).slice(0, 80) }];
+}
+await send("Page.navigate", { url: URL_BASE });
+await sleep(2500);
+
 let rows;
 try {
   rows = await evaluate(SCRIPT);
@@ -383,6 +495,8 @@ try {
     /* Windows 上偶发占用，忽略 */
   }
 }
+
+rows = [...pagingRows, ...rows];
 
 let failed = 0;
 for (const row of rows) {

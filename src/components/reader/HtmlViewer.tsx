@@ -4,6 +4,7 @@ import {
   Bookmark,
   Columns2,
   HelpCircle,
+  Languages,
   List,
   Rows3,
   Search,
@@ -11,9 +12,11 @@ import {
   X,
 } from "lucide-react";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { annotationApi, errorText, htmlApi, type Annotation } from "../../api";
+import { annotationApi, errorText, htmlApi, type Annotation, type JobScope } from "../../api";
 import type { Book, Progress, TextBook } from "../../types";
-import type { Prefs } from "../../lib/prefs";
+import type { Prefs, TranslationView } from "../../lib/prefs";
+import { useInlineTranslation } from "../../lib/useInlineTranslation";
+import { applyInlineTranslation, htmlBlocks } from "../../lib/inlineTranslation";
 import { sanitizeXhtml } from "../../lib/sanitize";
 import { resolvePageWidth } from "../../lib/pageWidth";
 import { focusChromeBand } from "../../lib/a11y";
@@ -85,6 +88,14 @@ interface Props {
   onExit: () => void;
   onProgress: (progress: Progress) => void;
   onOpenSettings: () => void;
+  /** 把当前这一章排进翻译队列（HTML / MD / DOCX / XLSX 共用） */
+  onTranslateChapter?: (input: {
+    paragraphs: string[];
+    scope: JobScope;
+    chapterRef: string;
+  }) => void;
+  /** 切换正文里的译文显示方式（存进 prefs） */
+  onTranslationViewChange?: (view: TranslationView) => void;
 }
 
 export default function HtmlViewer({
@@ -95,12 +106,16 @@ export default function HtmlViewer({
   onExit,
   onProgress,
   onOpenSettings,
+  onTranslateChapter,
+  onTranslationViewChange,
 }: Props) {
   const [meta, setMeta] = useState<TextBook | null>(null);
   const [chapterIndex, setChapterIndex] = useState(0);
   const [html, setHtml] = useState("");
   const [page, setPage] = useState(0);
   const [pageCount, setPageCount] = useState(1);
+  /** 注入译文会改变正文行数，用它触发一次页数重测 */
+  const [layoutToken, setLayoutToken] = useState(0);
   // 初值不超过窗口宽，避免首帧列宽超过屏幕（Android WebView 默认尺寸布局）
   const [pageWidth, setPageWidth] = useState(() =>
     resolvePageWidth(null, prefs.readerPageWidth, prefs.readerMargin),
@@ -162,6 +177,8 @@ export default function HtmlViewer({
   const initialProgress = useRef(book.progress);
 
   const chapters = meta?.chapters ?? [];
+  // 提前取：分页测量（依赖数组）与正文注入都要用，声明必须在使用之前
+  const inlineIndex = useInlineTranslation(book.id, prefs.translationView !== "off");
 
   // 打开
   useEffect(() => {
@@ -303,7 +320,15 @@ export default function HtmlViewer({
     } else {
       setPage((current) => Math.min(current, count - 1));
     }
-  }, [html, mode, pageWidth, prefs.readerFontSize, prefs.readerLineHeight, viewportH]);
+  }, [
+    html,
+    mode,
+    pageWidth,
+    prefs.readerFontSize,
+    prefs.readerLineHeight,
+    viewportH,
+    layoutToken,
+  ]);
 
   /*
    * 滚动模式：工具栏呼出 / 收起改变正文让位，滚动容器位置随之变化。
@@ -533,7 +558,44 @@ export default function HtmlViewer({
     return out;
   }, [annotations, chapterIndex]);
 
-  // 正文由 React 塞 innerHTML，换章整块替换，提交后重画即可
+  /**
+   * 翻译本章。段落从**已清理的 HTML** 里抽，与注入侧共用 `contentBlocks`，
+   * 块序号才和正文对得上。
+   */
+  const translateChapter = useCallback(() => {
+    const chapter = chapters[chapterIndex];
+    if (!onTranslateChapter || !chapter || !html.trim()) return;
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    const paragraphs = htmlBlocks(doc).map((el) =>
+      (el.textContent ?? "").replace(/\s+/g, " ").trim(),
+    );
+    if (paragraphs.length === 0) return;
+    onTranslateChapter({
+      paragraphs,
+      scope: { kind: "chapters", start: chapterIndex + 1, end: chapterIndex + 1 },
+      chapterRef: `html:${chapterIndex}`,
+    });
+  }, [onTranslateChapter, chapters, chapterIndex, html]);
+
+  /*
+   * 正文由 React 塞 innerHTML，换章整块替换：先注入译文，再画线。
+   * 译文节点带 `data-inline-translation`，划线收集文本时会跳过，
+   * 所以划线坐标仍是纯原文的，切换译文模式不会错位。
+   */
+  useLayoutEffect(() => {
+    const el = textRef.current;
+    if (!el || !html) return;
+    applyInlineTranslation(
+      el,
+      `html:${chapterIndex}`,
+      inlineIndex,
+      prefs.translationView,
+      "html",
+    );
+    // 注入发生在测量之后：递一次 token，让页数按新行数重算
+    setLayoutToken((n) => n + 1);
+  }, [html, chapterIndex, inlineIndex, prefs.translationView]);
+
   useLayoutEffect(() => {
     const el = textRef.current;
     if (!el || !html) return;
@@ -1040,6 +1102,17 @@ export default function HtmlViewer({
           <Search size={20} strokeWidth={2} />
         </button>
 
+        {onTranslateChapter && (
+          <button
+            className="reader-toolbar-btn reader-translate"
+            onClick={translateChapter}
+            aria-label="翻译本章"
+            title="翻译本章"
+          >
+            <Languages size={20} strokeWidth={2} />
+          </button>
+        )}
+
         {hasToc && (
           <button
             className="reader-toolbar-btn"
@@ -1119,6 +1192,27 @@ export default function HtmlViewer({
         </div>
 
         <div className="reader-page-indicator">{positionText}</div>
+
+        {onTranslationViewChange && (
+          <div className="reader-mode-toggle" role="group" aria-label="正文译文">
+            {(
+              [
+                ["off", "原文"],
+                ["parallel", "对照"],
+                ["replace", "译文"],
+              ] as const
+            ).map(([value, label]) => (
+              <button
+                key={value}
+                aria-pressed={prefs.translationView === value}
+                onClick={() => onTranslationViewChange(value)}
+                title={value === "off" ? "只看原文" : value === "parallel" ? "段内对照" : "只看译文"}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
 
         {!scrollOnly && (
           <div className="reader-mode-toggle" role="group" aria-label="阅读模式">

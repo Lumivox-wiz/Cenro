@@ -16,7 +16,7 @@ import { annotationApi, epubApi, errorText, type Annotation, type JobScope } fro
 import type { Book, EpubMeta, Progress } from "../../types";
 import type { Prefs, TranslationView } from "../../lib/prefs";
 import { sanitizeXhtml } from "../../lib/sanitize";
-import { applyInlineTranslation, EPUB_BLOCK_SELECTOR } from "../../lib/inlineTranslation";
+import { applyInlineTranslation, contentBlocks } from "../../lib/inlineTranslation";
 import { useInlineTranslation } from "../../lib/useInlineTranslation";
 import { rewriteImages } from "../../lib/epubAssets";
 import { resolvePageWidth } from "../../lib/pageWidth";
@@ -479,14 +479,10 @@ export default function EpubViewer({
     if (!onTranslateChapter || !chapter || !html.trim()) return;
 
     const doc = new DOMParser().parseFromString(html, "text/html");
-    const blocks = doc.querySelectorAll(EPUB_BLOCK_SELECTOR);
-    const paragraphs: string[] = [];
-    blocks.forEach((el) => {
-      // 嵌套列表的 <li> 会把父项的文字再交一遍，跳过
-      if (el.parentElement?.closest("li, blockquote")) return;
-      const text = (el.textContent ?? "").replace(/\s+/g, " ").trim();
-      if (text) paragraphs.push(text);
-    });
+    // 与注入侧同一份块规则：嵌套 <li> 会被过滤，空块不计序号
+    const paragraphs = contentBlocks(doc).map((el) =>
+      (el.textContent ?? "").replace(/\s+/g, " ").trim(),
+    );
     if (paragraphs.length === 0) return;
 
     onTranslateChapter({

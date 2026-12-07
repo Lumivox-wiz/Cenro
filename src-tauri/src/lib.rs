@@ -49,6 +49,18 @@ pub struct CachedText {
     pub text: String,
 }
 
+/// 最近一次打开的富文本缓存（HTML / MD / DOCX / XLSX）。
+///
+/// 这几种格式的「章节」都只是同一份 HTML 的字节区间；每翻一章重新解压、
+/// 解析、转换整本书，章一多就是几百次重复劳动。缓存键是「书 + 文件 mtime」。
+pub struct CachedHtml {
+    pub book_id: String,
+    pub mtime: i64,
+    pub html: String,
+    /// 源文件编码（HTML / MD 由编码探测得到；DOCX / XLSX 固定 utf-8）
+    pub encoding: String,
+}
+
 /// 全局状态：单个 SQLite 连接 + 封面缓存目录 + 文本缓存。
 /// 阅读器是单窗口应用，单连接加互斥足够；将来多窗口再换连接池。
 ///
@@ -58,6 +70,8 @@ pub struct AppState {
     pub db: Arc<Mutex<rusqlite::Connection>>,
     pub cover_dir: PathBuf,
     pub text_cache: Mutex<Option<CachedText>>,
+    /// 富文本转换结果（HTML / MD / DOCX / XLSX），避免每章重解析整本书
+    pub html_cache: Mutex<Option<Arc<CachedHtml>>>,
     /// CBZ 按需解压的落盘目录
     pub comic_cache: PathBuf,
     /// EPUB 内图片等资源按需解压的落盘目录
@@ -329,6 +343,7 @@ pub fn run() {
                 db: std::sync::Arc::clone(&db),
                 cover_dir,
                 text_cache: Mutex::new(None),
+                html_cache: Mutex::new(None),
                 comic_cache,
                 epub_cache,
                 data_dir: data_dir.clone(),

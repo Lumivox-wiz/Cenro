@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import { UploadCloud } from "lucide-react";
@@ -107,6 +115,9 @@ function fileNameOf(path: string): string {
   return parts[parts.length - 1] || path;
 }
 
+/** 书架一次渲染多少本。几千本的书库先出首屏，滚到底再续。 */
+const SHELF_PAGE_SIZE = 300;
+
 export default function App() {
   const [prefs, setPrefsState] = useState<Prefs>(() => loadPrefs());
   const [books, setBooks] = useState<Book[]>([]);
@@ -119,6 +130,10 @@ export default function App() {
   const [tagEditing, setTagEditing] = useState<Book | null>(null);
   const [exportingBooks, setExportingBooks] = useState(false);
   const [query, setQuery] = useState("");
+  // 输入框保持跟手；筛选与排序用延迟值，大库时不卡每一次击键
+  const deferredQuery = useDeferredValue(query);
+  const [visibleLimit, setVisibleLimit] = useState(SHELF_PAGE_SIZE);
+  const moreRef = useRef<HTMLButtonElement | null>(null);
   const [loading, setLoading] = useState(true);
   const [importing, setImporting] = useState(false);
   /** 拖拽文件悬停在窗口上：显示全窗口投放层 */
@@ -1282,7 +1297,7 @@ export default function App() {
   const libraryStats = useMemo(() => computeStats(books), [books]);
 
   const visible = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = deferredQuery.trim().toLowerCase();
     const collator = new Intl.Collator("zh-CN");
 
     // 分类规则集中在 lib/filters：侧栏与顶部下拉共用一套，避免口径漂移
@@ -1314,7 +1329,34 @@ export default function App() {
       );
     }
     return sorted;
-  }, [books, filter, query, prefs.sort, tagFilter, tagMap]);
+  }, [books, filter, deferredQuery, prefs.sort, tagFilter, tagMap]);
+
+  // 筛选 / 排序变化回到首屏：沿用之前的「已加载 900 本」会从半截开始
+  useEffect(() => {
+    setVisibleLimit(SHELF_PAGE_SIZE);
+  }, [filter, tagFilter, deferredQuery, prefs.sort]);
+
+  const shown = useMemo(() => visible.slice(0, visibleLimit), [visible, visibleLimit]);
+  const hasMore = shown.length < visible.length;
+
+  const loadMore = useCallback(() => {
+    setVisibleLimit((n) => Math.min(visible.length, n + SHELF_PAGE_SIZE));
+  }, [visible.length]);
+
+  // 滚到底自动续载；按钮本身也是键盘可达的入口
+  useEffect(() => {
+    if (!hasMore) return;
+    const el = moreRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) loadMore();
+      },
+      { rootMargin: "400px" },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [hasMore, loadMore, visibleLimit]);
 
   /*
    * 「正在读的那一本」：有进度、没读完、最近打开时间最大的那一本。
@@ -1461,33 +1503,51 @@ export default function App() {
       <ShelfSkeleton />
     ) : visible.length > 0 || pendingImports.length > 0 ? (
       prefs.view === "grid" ? (
-        <div className="shelf-grid">
-          {pendingImports.map((item) => (
-            <ImportCard key={item.key} item={item} />
-          ))}
-          {visible.map((book) => (
-            <BookCard
-              key={book.id}
-              book={book}
-              onOpen={handleOpen}
-              onMenu={handleMenu}
-              coverRev={coverRev}
-              selecting={selection !== null}
-              selected={selection?.has(book.id) ?? false}
-              onToggleSelect={toggleSelect}
-              emphasis={book.id === readingNowId}
-            />
-          ))}
-        </div>
+        <>
+          <div className="shelf-grid">
+            {pendingImports.map((item) => (
+              <ImportCard key={item.key} item={item} />
+            ))}
+            {shown.map((book) => (
+              <BookCard
+                key={book.id}
+                book={book}
+                onOpen={handleOpen}
+                onMenu={handleMenu}
+                coverRev={coverRev}
+                selecting={selection !== null}
+                selected={selection?.has(book.id) ?? false}
+                onToggleSelect={toggleSelect}
+                emphasis={book.id === readingNowId}
+              />
+            ))}
+          </div>
+          {hasMore && (
+            <div className="shelf-more">
+              <button ref={moreRef} className="btn btn-secondary" onClick={loadMore}>
+                加载更多（还有 {visible.length - shown.length} 本）
+              </button>
+            </div>
+          )}
+        </>
       ) : (
-        <ShelfList
-          books={visible}
-          onOpen={handleOpen}
-          onMenu={handleMenu}
-          coverRev={coverRev}
-          pending={pendingImports}
-          emphasisId={readingNowId}
-        />
+        <>
+          <ShelfList
+            books={shown}
+            onOpen={handleOpen}
+            onMenu={handleMenu}
+            coverRev={coverRev}
+            pending={pendingImports}
+            emphasisId={readingNowId}
+          />
+          {hasMore && (
+            <div className="shelf-more">
+              <button ref={moreRef} className="btn btn-secondary" onClick={loadMore}>
+                加载更多（还有 {visible.length - shown.length} 本）
+              </button>
+            </div>
+          )}
+        </>
       )
     ) : (
       <EmptyState
@@ -1579,6 +1639,8 @@ export default function App() {
             onExit={handleExitReader}
             onProgress={handleProgress}
             onOpenSettings={() => setSettingsOpen(true)}
+            onTranslateChapter={translateChapter}
+            onTranslationViewChange={(value) => setPrefs({ translationView: value })}
           />
         ) : readingBook.format === "epub" ? (
           <EpubViewer

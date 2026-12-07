@@ -18,8 +18,11 @@ import type { Annotation } from "../api";
 
 const PREFS_KEY = "reader.prefs.v1";
 
-/** 十几本书，覆盖三种书架配色来源：真封面（无）、文字封面、异常态 */
-function makeBooks(): Book[] {
+/**
+ * 十几本书，覆盖三种书架配色来源：真封面（无）、文字封面、异常态。
+ * `extra` 只给浏览器冒烟用（`?shelf=600`）：复制出足够多的书核对首屏分页。
+ */
+function makeBooks(extra = 0): Book[] {
   const base = Date.UTC(2026, 10, 16, 3, 0, 0) / 1000;
   const seed: Array<[string, Book["type"], Book["format"], string | null, number, Progress | null]> = [
     ["长夜将尽", "novel", "epub", "沈砚", 62, { kind: "epub", cfi: null, href: "ch3.xhtml", progression: 0.42 }],
@@ -36,30 +39,46 @@ function makeBooks(): Book[] {
     ["未命名的第七本", "novel", "txt", null, 0, null],
   ];
 
-  return seed.map(([title, type, format, author, sizeMb, progress], i): Book => ({
-    id: `dev-${i}`,
-    type,
-    format,
-    path: `C:\\Books\\${title}.${format}`,
-    size: sizeMb * 1024 * 1024,
-    mtime: base - i * 86_400,
-    title,
-    author,
-    cover_path: null,
-    cover_state: "placeholder",
-    meta_locked: false,
-    // 倒数第二本演示「待恢复」，最后一本演示「文件已丢失」
-    status: i === 10 ? "pending" : "ok",
-    private: false,
-    missing: i === 11,
-    progress,
-    metadata: null,
-    added_at: base - i * 3600,
-    last_read_at: progress ? base - i * 5400 : null,
-  })).map((book): Book =>
-    // 浏览器里没有真实文件：PDF 指向内联的最小文档，否则 pdf.js 只会拿到一个不存在的路径
-    book.format === "pdf" ? { ...book, path: PDF_FIXTURE } : book,
-  );
+  const list = seed
+    .map(([title, type, format, author, sizeMb, progress], i): Book => ({
+      id: `dev-${i}`,
+      type,
+      format,
+      path: `C:\\Books\\${title}.${format}`,
+      size: sizeMb * 1024 * 1024,
+      mtime: base - i * 86_400,
+      title,
+      author,
+      cover_path: null,
+      cover_state: "placeholder",
+      meta_locked: false,
+      // 倒数第二本演示「待恢复」，最后一本演示「文件已丢失」
+      status: i === 10 ? "pending" : "ok",
+      private: false,
+      missing: i === 11,
+      progress,
+      metadata: null,
+      added_at: base - i * 3600,
+      last_read_at: progress ? base - i * 5400 : null,
+    }))
+    .map((book): Book =>
+      // 浏览器里没有真实文件：PDF 指向内联的最小文档，否则 pdf.js 只会拿到一个不存在的路径
+      book.format === "pdf" ? { ...book, path: PDF_FIXTURE } : book,
+    );
+
+  if (extra <= list.length) return list;
+  const out = [...list];
+  for (let i = list.length; i < extra; i += 1) {
+    const src = list[i % list.length];
+    out.push({
+      ...src,
+      id: `dev-extra-${i}`,
+      title: `${src.title} · ${i}`,
+      // 路径只用于显示与调试，加序号避免完全重复
+      path: `${src.path}#${i}`,
+    });
+  }
+  return out;
 }
 
 const CHAPTERS = ["第一章 雨落在旧站台", "第二章 借来的名字", "第三章 灯下的地图"];
@@ -234,7 +253,16 @@ export function installDevMock(): void {
     }
   }
 
-  const books = makeBooks();
+  // `?shelf=N`：只给浏览器冒烟造一个「大书库」，核对分页与加载更多
+  const shelfExtra = (() => {
+    try {
+      const n = Number(new URLSearchParams(location.search).get("shelf") ?? 0);
+      return Number.isFinite(n) ? Math.max(0, Math.min(5000, Math.floor(n))) : 0;
+    } catch {
+      return 0;
+    }
+  })();
+  const books = makeBooks(shelfExtra);
   const roots: LibraryRoot[] = [{ id: 1, path: "C:\\Books", added_at: books[0].added_at }];
 
   /*
@@ -282,6 +310,10 @@ export function installDevMock(): void {
       "翻译服务返回 500。服务端出错了，看看推理服务的窗口里有没有报错。",
     ),
   ];
+  // 无名手记（MD）与夜航船（DOCX）各有一条译完的任务：
+  // 前者覆盖滚动模式，后者覆盖分页模式与表格单元格
+  jobs.push(job("job-md", books[9].id, "completed", 1, 1, 0, "html:0"));
+  jobs.push(job("job-docx", books[3].id, "completed", 1, 1, 0, "html:0"));
   // 原文必须与假 EPUB ch1.xhtml 的前三个块逐字相同：
   // 阅读器会校验原文再插译文，对不上就不插（防止书改过之后贴错段落）。
   const jobText = [
@@ -290,6 +322,58 @@ export function installDevMock(): void {
     "广播里的女声第三次报错了站名1，没有人纠正它，也没有人下车。书摊老板从抽屉里摸出一本旧书，封皮被翻得起了毛边，书脊上用铅笔写着一个不属于任何人的名字。",
   ];
   const jobTranslated = ["第一章 · 夜行列车", "雨从午后下到傍晚。他收起伞，靠在长椅上，伞骨上还沾着上一趟旅程的泥。", "广播把站名报错了三次，没人纠正，也没人下车。书摊老板翻出一本旧书，书脊上写着个陌生的名字。"];
+
+  // HTML 族（这里用 MD）的正文块：与 MD_HTML 的顺序逐字对应，供正文内嵌冒烟核对
+  const mdSource = [
+    "第一章 起风",
+    "写字的地方要安静，最好窗外有雨。手上的笔记与心里的句子不必一致。",
+    "三条备忘",
+    "先写，再改。",
+    "删掉形容词。",
+    "读出声。",
+    "const patience = () => time + repeat;",
+    "最后一段用来验证段落间距。",
+  ];
+  const mdTranslated = [
+    "Chapter 1 · Rising Wind",
+    "A quiet place to write, ideally with rain outside. The notes in hand need not match the sentences in the heart.",
+    "Three notes",
+    "Write first, revise later.",
+    "Delete the adjectives.",
+    "Read it aloud.",
+    "const patience = () => time + repeat;",
+    "The last paragraph checks spacing.",
+  ];
+
+  // DOCX 的正文块：段落 + 表头 + 单元格，顺序与 DOCX_HTML 一致
+  const docxSource = [
+    "夜航船·校注本",
+    "卷一 天文部。凡例：此书为笺注本，正文与注文以字号区分。",
+    "卷",
+    "部",
+    "条数",
+    "一",
+    "天文",
+    "一百零七",
+    "二",
+    "地理",
+    "九十三",
+    "注：条目按原书次序排列，未作分类重排。",
+  ];
+  const docxTranslated = [
+    "Night-Sailing Boat · Annotated",
+    "Volume One: Astronomy. Note: this is an annotated edition; main text and commentary differ in type size.",
+    "Vol.",
+    "Section",
+    "Entries",
+    "1",
+    "Astronomy",
+    "107",
+    "2",
+    "Geography",
+    "93",
+    "Note: entries follow the original order and are not regrouped.",
+  ];
 
   // 标签：内存里一份 Map，够侧栏与编辑弹窗走通
   const bookTags = new Map<string, string[]>();
@@ -372,21 +456,37 @@ export function installDevMock(): void {
       elapsed_ms: 42,
     }),
     /* 翻译任务：任务面板的视觉自查用（真后端里这些数要跑几分钟才有） */
-    list_translation_jobs: () => jobs,
+    list_translation_jobs: (a) =>
+      typeof a.bookId === "string" ? jobs.filter((j) => j.book_id === a.bookId) : jobs,
     get_translation_worker_status: () => ({
       state: "running",
       job_id: "job-1",
       reason: null,
       message: null,
     }),
-    translation_job_text: () => [
-      { seq: 0, status: "completed", chapter_ref: "href:ch1.xhtml", block_index: 0,
-        error_class: null, last_error: null, source: jobText, translated: jobTranslated },
-      { seq: 1, status: "failed", chapter_ref: "href:ch1.xhtml", block_index: 3,
-        error_class: "retryable",
-        last_error: "翻译服务 90 秒没有响应（http://127.0.0.1:5001/v1/chat/completions）。",
-        source: [], translated: [] },
-    ],
+    translation_job_text: (a) => {
+      const since = typeof a?.sinceSeq === "number" ? a.sinceSeq : -1;
+      const rows =
+        a?.id === "job-md"
+          ? [
+              { seq: 0, status: "completed", chapter_ref: "html:0", block_index: 0,
+                error_class: null, last_error: null, source: mdSource, translated: mdTranslated },
+            ]
+          : a?.id === "job-docx"
+            ? [
+                { seq: 0, status: "completed", chapter_ref: "html:0", block_index: 0,
+                  error_class: null, last_error: null, source: docxSource, translated: docxTranslated },
+              ]
+            : [
+                { seq: 0, status: "completed", chapter_ref: "href:ch1.xhtml", block_index: 0,
+                  error_class: null, last_error: null, source: jobText, translated: jobTranslated },
+                { seq: 1, status: "failed", chapter_ref: "href:ch1.xhtml", block_index: 3,
+                  error_class: "retryable",
+                  last_error: "翻译服务 90 秒没有响应（http://127.0.0.1:5001/v1/chat/completions）。",
+                  source: [], translated: [] },
+              ];
+      return rows.filter((b) => b.seq > since);
+    },
     act_on_translation_job: (a) => jobs.find((j) => j.id === a.id) ?? jobs[0],
     delete_translation_job: () => ({ deleted: true, cancelling: false }),
     create_translation_job: () => ({ job: jobs[0], created: false, cancelling: false }),

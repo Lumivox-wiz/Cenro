@@ -294,10 +294,12 @@ pub struct NewBatch {
 /// 校验放在建任务之前，而不是让 worker 跑到一半发现第 7 批是空的：
 /// 那时用户已经等了十几分钟，错误还只能显示成「有一批失败了」。
 ///
-/// **一批只能有一次请求**（≤ [`CHUNK`] 行）。`attempts` 记在批次上，一批里塞 60 行
-/// 会变成三次请求共用一份重试计数：失败时说不清是哪一段、退避也按三次算。
+/// **一批最好一次请求**（≤ [`CHUNK`] 行）。调用方还应按字符预算
+/// （[`crate::translate::CHUNK_CHARS`]）切批；超预算的老批次会在请求层再拆，
+/// 失败时按整批重试。`attempts` 记在批次上，一批里塞 60 行会变成三次请求
+/// 共用一份重试计数：失败时说不清是哪一段、退避也按三次算。
 /// 这条不做成「自动拆分」，是因为自动拆分会改变 `total_batches`，
-/// 而 `total_batches` 是建任务时就算定的——让调用方按 20 行一批地切，比分完再合并更清楚。
+/// 而 `total_batches` 是建任务时就算定的——让调用方切好再传，比分完再合并更清楚。
 pub fn validate_new_batches(batches: &[NewBatch]) -> Result<()> {
     if batches.is_empty() {
         return Err(AppError::Other("这个范围里没有可翻译的文本".to_string()));
@@ -879,20 +881,27 @@ pub struct BatchText {
     pub translated: Vec<String>,
 }
 
-/// 取一个任务所有批次的文本（按 seq 升序）。
+/// 取一个任务的批次文本（按 seq 升序）。
+///
+/// `since_seq` 只返回序号更大的批次：正文内嵌译文每译完一批就要重取一次，
+/// 整本几百批时全量传输会把 IPC 变成瓶颈。
 ///
 /// 解析失败的行给空数组而不是整条报错：库里存的是当初写入的 JSON，
 /// 真坏了也应当让别的批次照常读出来，而不是整本书的译文一起打不开。
-pub fn job_text(conn: &Connection, job_id: &str) -> Result<Vec<BatchText>> {
+pub fn job_text(
+    conn: &Connection,
+    job_id: &str,
+    since_seq: Option<i64>,
+) -> Result<Vec<BatchText>> {
     // 不存在要报错，而不是返回空列表（前端会显示成「还没有译文」）
     read_status(conn, job_id)?;
 
     let mut stmt = conn.prepare(
         "SELECT seq, status, chapter_ref, block_index, error_class, last_error,
                 source_text, translated_text
-           FROM translation_job_batches WHERE job_id = ?1 ORDER BY seq",
+           FROM translation_job_batches WHERE job_id = ?1 AND seq > ?2 ORDER BY seq",
     )?;
-    let rows = stmt.query_map(params![job_id], |r| {
+    let rows = stmt.query_map(params![job_id, since_seq.unwrap_or(i64::MIN)], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,
@@ -2338,7 +2347,7 @@ mod tests {
         )
         .unwrap();
 
-        let rows = job_text(&conn, "j1").unwrap();
+        let rows = job_text(&conn, "j1", None).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].seq, 0);
         assert_eq!(rows[0].source, vec!["原文".to_string()]);
@@ -2349,6 +2358,11 @@ mod tests {
         // 没译出来的批次给空数组，前端据此显示「这一批没翻出来」
         assert_eq!(rows[1].translated.len(), 0);
         assert_eq!(rows[1].error_class.as_deref(), None);
+
+        // 增量读：只拿 seq 更大的批次
+        let tail = job_text(&conn, "j1", Some(0)).unwrap();
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].seq, 1);
     }
 
     /* ---------------- 启动恢复（P1.2.4） ---------------- */

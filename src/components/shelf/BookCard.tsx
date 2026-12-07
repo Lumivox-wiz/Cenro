@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { Check, MoreHorizontal } from "lucide-react";
 import { fileUrl } from "../../api";
 import { formatRecent, progressPercent } from "../../lib/format";
@@ -36,7 +37,7 @@ interface Props {
  * 按钮里放按钮是非法嵌套，浏览器会把内层拆出去，悬停区的点击行为会随机失效。
  * 所以卡面（打开）与右上角「更多」是兄弟节点，后者绝对定位盖在前者之上。
  */
-export default function BookCard({
+export default memo(function BookCard({
   book,
   onOpen,
   onMenu,
@@ -212,4 +213,4 @@ export default function BookCard({
       )}
     </div>
   );
-}
+});

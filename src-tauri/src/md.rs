@@ -31,17 +31,24 @@ pub fn to_html(src: &str) -> String {
 /// **整篇作为一章**，不按 h1/h2 切开。Markdown 是笔记，读法是「一路往下滚」：
 /// 分章会让滚动在章末停住（要再滚一下才进下一章），长表格与代码块也会被拆成两段。
 /// 目录由前端从渲染后的 `<h1>/<h2>` 现场提取，不依赖后端切章。
+/// 生产链路走 `CachedHtml`；这里保留「从文件到建书」的完整路径给单测。
+#[cfg(test)]
 pub fn open_html(path: &Path) -> Result<TextBook> {
     let (html, encoding) = read_as_html(path)?;
-    Ok(TextBook {
-        encoding,
+    Ok(book_from_html(&html, &encoding))
+}
+
+/// 已经转成 HTML 时的建书逻辑（缓存命中后复用，避免再读一遍原文件）。
+pub fn book_from_html(html: &str, encoding: &str) -> TextBook {
+    TextBook {
+        encoding: encoding.to_string(),
         total_bytes: html.len(),
         chapters: vec![Chapter {
-            title: first_h1(&html).unwrap_or_default(),
+            title: first_h1(html).unwrap_or_default(),
             start: 0,
             end: html.len(),
         }],
-    })
+    }
 }
 
 /// 第一个 `<h1>` 的纯文本，用作整篇的标题（拿不到就留空，前端显示文件名）。
@@ -56,12 +63,15 @@ fn first_h1(html: &str) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-/// 取某一章的 HTML 片段。转换是纯函数且很快，按需重算即可，不必落缓存。
+/// 取某一章的 HTML 片段。生产链路走 `CachedHtml` + `html::slice_html`，
+/// 这里保留给单测直接验证「读文件 → 转 HTML → 切片」的完整路径。
+#[cfg(test)]
 pub fn chapter_html(path: &Path, start: usize, end: usize) -> Result<String> {
     let (html, _) = read_as_html(path)?;
     Ok(crate::html::slice_html(&html, start, end))
 }
 
+#[cfg(test)]
 fn read_as_html(path: &Path) -> Result<(String, String)> {
     let bytes = std::fs::read(path)?;
     let (src, encoding) = util::decode_text(&bytes);

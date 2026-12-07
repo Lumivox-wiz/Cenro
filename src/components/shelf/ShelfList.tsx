@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { fileUrl } from "../../api";
 import { formatRecent, progressPercent } from "../../lib/format";
 import { FORMAT_LABEL, type Book } from "../../types";
@@ -19,7 +20,7 @@ interface Props {
 }
 
 /** 4.2 列表视图：行高 64px，列＝封面 / 标题 / 格式 / 进度 / 最近阅读。 */
-export default function ShelfList({
+export default memo(function ShelfList({
   books,
   onOpen,
   onMenu,
@@ -153,4 +154,4 @@ export default function ShelfList({
       })}
     </div>
   );
-}
+});

@@ -6,13 +6,17 @@
 //! 切章位置用「原始文件里的字节偏移」表示，进度模型沿用 `Progress::Text`
 //! 的 offset/chapter/total，不必新增一套。
 
+#[cfg(test)]
 use crate::error::Result;
 use crate::text::{Chapter, TextBook};
+#[cfg(test)]
 use std::path::Path;
 
 /// 认作章节边界的标题级别。h4 以下多是段落小标题，切太碎反而难读。
 const HEADING_LEVELS: [u8; 2] = [b'1', b'2'];
 
+/// 生产链路走 `CachedHtml`；这里保留「从文件到建书」的完整路径给单测。
+#[cfg(test)]
 pub fn open(path: &Path) -> Result<TextBook> {
     let raw = std::fs::read(path)?;
     let (html, encoding) = crate::util::decode_text(&raw);
@@ -42,7 +46,9 @@ pub fn chapters_from_html(html: &str) -> Vec<Chapter> {
     chapters
 }
 
-/// 取某一章的原始 HTML 片段，前端负责清理与渲染。
+/// 取某一章的原始 HTML 片段。生产链路走 `CachedHtml` + [`slice_html`]，
+/// 这里保留给单测直接验证「从文件到切片」的完整路径。
+#[cfg(test)]
 pub fn chapter(path: &Path, start: usize, end: usize) -> Result<String> {
     let raw = std::fs::read(path)?;
     let (html, _) = crate::util::decode_text(&raw);

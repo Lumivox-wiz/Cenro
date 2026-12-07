@@ -216,9 +216,17 @@ pub fn resource(
 
 /// 读取单个章节的原始 XHTML。清理交给前端（需要按 DOM 语义移除脚本与事件属性）。
 pub fn chapter(path: &Path, href: &str) -> Result<String> {
-    let file = File::open(path)?;
-    let mut archive = ZipArchive::new(file)?;
-    read_text(&mut archive, href)
+    chapter_from(&mut open_archive(path)?, href)
+}
+
+/// 打开一次归档，之后可以连续取章。书内搜索逐章读取时用，
+/// 避免每章都重新解析一次 ZIP 中央目录。
+pub fn open_archive(path: &Path) -> Result<ZipArchive<File>> {
+    Ok(ZipArchive::new(File::open(path)?)?)
+}
+
+pub fn chapter_from(archive: &mut ZipArchive<File>, href: &str) -> Result<String> {
+    read_text(archive, href)
 }
 
 #[cfg(test)]

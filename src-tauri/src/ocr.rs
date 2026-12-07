@@ -5,9 +5,9 @@
 //! 「渲染成 JPEG」，这个模块只负责「认字 + 落库」。两端都好做：
 //! Rust 侧拿到的是压缩过的几百 KB，不必为了一页 OCR 引一个 PDF 引擎。
 //!
-//! 模型是 PP-OCRv6 tiny（det 1.74 MB + rec 4.28 MB），放在 `resources/ocr/`。
-//! 选它而不是 v5 mobile 的原因见 docs/OCR_RESEARCH.md：手机上整本 72 页
-//! 约 22 秒、峰值 185 MB，而识别结果与 v5 在正文页上逐字一致。
+//! 模型是 PP-OCRv6 tiny（det 1.8 MB + rec 16.6 MB + 词典 90 KB），放在 `resources/ocr/`。
+//! 选型与实测见 docs/OCR_RESEARCH.md；体积代价是安装包约 +12 MB，
+//! 换来的是日漫竖排可用、中文正文识别略好。
 
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -23,7 +23,7 @@ pub const ENGINE_ID: &str = "ppocrv6-tiny-ort";
 ///
 /// 这样两端只有一条路径：Windows 的资源在 exe 旁边、安卓的在 APK 里，
 /// 用运行时路径去读要各写一套（安卓那边是 `resource_dir()` 的特殊解析，
-/// 出错时表现为「模型找不到」而不是编译错误）。6 MB 换掉这个不确定性，值。
+/// 出错时表现为「模型找不到」而不是编译错误）。18 MB 换掉这个不确定性，值。
 const DET: &[u8] = include_bytes!("../resources/ocr/det.onnx");
 const REC: &[u8] = include_bytes!("../resources/ocr/rec.onnx");
 const DICT: &[u8] = include_bytes!("../resources/ocr/dict.txt");
