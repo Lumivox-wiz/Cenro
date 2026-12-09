@@ -6,6 +6,14 @@
 
 **v1.0.1**（2026-11-19）· Windows 与 Android 都有可安装构建 · [GPL-3.0-or-later](LICENSE) · Tauri 2 + React 19
 
+> **In English:** Cenro （岑序） is a local-first reader that puts novels, comics, and PDFs on a single shelf. It works with files you already own — no account, no online bookstore, and no recommendation feed. Reading progress, bookmarks, highlights, notes, and tags are stored locally in a single SQLite database, and annotations can be exported and re-imported.
+>
+> - **Formats:** TXT, EPUB, MOBI/AZW3, FB2, HTML and Markdown; CBZ/CBR/CBT/CB7 and image folders; PDF, OFD, DOCX/RTF, and XLSX.
+> - **Reading:** paginated or continuous scrolling, full-text search, precise annotation anchors, a PIN-protected private shelf, and local or WebDAV backup.
+> - **Platforms:** installable Windows and Android builds are available from [Releases](https://github.com/Lumivox-wiz/Cenro/releases). Built with Tauri 2, React 19, and Rust; licensed under GPL-3.0-or-later.
+>
+> The detailed documentation below is currently in Chinese.
+
 ![书架](docs/screenshots/shelf.png)
 
 <p align="center"><sub>书架：网格视图。示例数据由本地开发用的假后端提供，不是真实书目。</sub></p>
