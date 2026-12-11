@@ -318,6 +318,13 @@ const SCRIPT = String.raw`(async () => {
     await sleep(300);
   }
   check("设置八页", rendered === labels.length, rendered + "/" + labels.length);
+  const firstItem = document.querySelector(".settings-item");
+  check(
+    "设置首页行高 48px",
+    !!firstItem && Math.round(firstItem.getBoundingClientRect().height) === 48,
+    firstItem ? String(Math.round(firstItem.getBoundingClientRect().height)) : "",
+  );
+  check("品牌名不暴露隐私手势", !document.querySelector(".topbar-brand")?.hasAttribute("title"));
 
   // ---- WebDAV 表单：明文地址要警告，密码框不能回显已存密码 ----
   [...document.querySelectorAll(".settings-item")]
@@ -428,6 +435,23 @@ const SCRIPT = String.raw`(async () => {
   document.querySelector(".dialog .btn-primary")?.click();
   await sleep(500);
   check("主题页恢复 material", prefs().material === "flat", String(prefs().material));
+
+  document.querySelector(".drawer-crumb")?.click();
+  await sleep(300);
+  await clickItem("关于");
+  check(
+    "关于页版本",
+    (document.querySelector(".about-version")?.textContent || "").includes("1.0.2"),
+    document.querySelector(".about-version")?.textContent ?? "",
+  );
+  const aboutLabels = [...document.querySelectorAll(".about-row-label")].map((e) => e.textContent);
+  check(
+    "关于页格式与侧栏同源",
+    aboutLabels.includes("文本") &&
+      aboutLabels.includes("电子书") &&
+      aboutLabels.includes("漫画"),
+    aboutLabels.join("/"),
+  );
   document.querySelector('button[aria-label="关闭设置"]')?.click();
 
   return out;
@@ -470,6 +494,8 @@ const NARROW_SCRIPT = String.raw`(async () => {
   viewList?.click();
   await sleep(500);
   check("窄屏切列表视图", !!document.querySelector(".shelf-list") && prefs().view === "list", prefs().view);
+  const head = document.querySelector(".list-head")?.textContent ?? "";
+  check("列表头写「格式」", head.includes("格式") && !head.includes("类型"), head.replace(/\s+/g, " "));
 
   document.querySelector(".topbar-filter")?.click();
   await sleep(300);
