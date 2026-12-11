@@ -48,7 +48,7 @@ f0b25e3 docs(release): G0 发布基线核查与提交移植计划
 | `Cenro_1.0.2_x64-setup.exe` | 8.5 MiB | `a119bf8b3ebfdbe52d6c7d971ee5ddd9ca2559e3348e3fe8077297748f03c624` |
 | `Cenro_1.0.2_x64_en-US.msi` | 22 MiB | `7724c880cd06c827b2190680cd53cf8a4c30016605542a8071b1df3a5a4279a1` |
 | `Cenro-1.0.2-win-x64-portable.exe` | 24 MiB | `8cb57885bccf119ad7538b14188ba150502442802097eca7d1ab6681b2b80237` |
-| `Cenro-1.0.2-android-arm64.apk` | 28 MiB | `6d1551e30807ca990765f3c38df5f04d2028d5d8ac4032bd3a1ef2def7e98e01` |
+| `Cenro-1.0.2-android-arm64.apk` | 28 MiB | `e056d29b25682387143378f1fe9f0c8b91ee12dd49155c97e4ada9f2e055d426` |
 
 - Windows exe 元数据：1.0.2 / 1.0.2。
 - Android：`versionCode 1000002`、`versionName 1.0.2`，debug keystore 签名，`apksigner verify` 通过。
