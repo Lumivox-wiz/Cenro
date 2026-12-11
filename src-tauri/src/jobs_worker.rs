@@ -150,16 +150,29 @@ impl JobWorker {
         }
     }
 
-    /// 起一个后台线程。线程随进程一起结束——没有「优雅停机」这一说：
-    /// 在途请求打断不了，而状态全在库里，下次启动的恢复会接着跑。
-    pub fn spawn(worker: Arc<JobWorker>) -> std::io::Result<std::thread::JoinHandle<()>> {
-        std::thread::Builder::new()
-            .name("translate-worker".into())
-            .spawn(move || worker.run_forever())
+    /// 起一组后台线程（上限见 [`crate::jobs::MAX_CONCURRENCY`]）。
+    ///
+    /// 线程随进程一起结束——没有「优雅停机」这一说：在途请求打断不了，
+    /// 而状态全在库里，下次启动的恢复会接着跑。实际同时跑几个任务由
+    /// `JobRuntime::max_concurrency()` 决定，默认 1，线程多也不代表并发高。
+    pub fn spawn(worker: Arc<JobWorker>) -> std::io::Result<Vec<std::thread::JoinHandle<()>>> {
+        let mut handles = Vec::with_capacity(crate::jobs::MAX_CONCURRENCY);
+        for i in 0..crate::jobs::MAX_CONCURRENCY {
+            let w = Arc::clone(&worker);
+            handles.push(
+                std::thread::Builder::new()
+                    .name(format!("translate-worker-{i}"))
+                    .spawn(move || w.run_forever())?,
+            );
+        }
+        Ok(handles)
     }
 
     fn run_forever(&self) {
         loop {
+            if self.runtime.is_halted() {
+                return;
+            }
             // 先记代数再查库：反过来的话，「查完没活 → 用户新建任务 → 才开始等」
             // 这一次通知会丢，新任务得等满一个轮询周期
             let generation = self.runtime.generation();
@@ -167,8 +180,8 @@ impl JobWorker {
                 Tick::Worked => continue,
                 Tick::Idle => {
                     // 空闲态要显式写回：上一轮跑完任务后 health 还停在 running，
-                    // 用户查状态会以为有任务在跑。
-                    self.runtime.set_status(WorkerStatus::idle());
+                    // 用户查状态会以为有任务在跑。多 worker 下还有别人在跑时保持 running。
+                    self.runtime.refresh_idle();
                     self.runtime.wait_since(generation, IDLE_POLL);
                 }
                 Tick::Halted => return,
@@ -180,6 +193,14 @@ impl JobWorker {
     ///
     /// 单独暴露是为了测试：测试直接调它，不用等 30 秒的轮询，也不用起线程。
     fn tick(&self) -> Tick {
+        if self.runtime.is_halted() {
+            return Tick::Halted;
+        }
+        // 没有空位就不查库：多 worker 共用同一个并发上限
+        if self.runtime.active_jobs() >= self.runtime.max_concurrency() {
+            return Tick::Idle;
+        }
+
         let job_id = match self.db(|c| pick_queued(c)) {
             Ok(Some(id)) => id,
             Ok(None) => return Tick::Idle,
@@ -196,6 +217,10 @@ impl JobWorker {
         let control = Arc::new(JobControl::new());
         let claimed = {
             let mut leases = self.runtime.lifecycle.lock();
+            // 两个线程可能同时通过上面的快速检查，抢之前再确认一次
+            if leases.len() >= self.runtime.max_concurrency() {
+                return Tick::Idle;
+            }
             match self.db(|c| claim(c, &job_id)) {
                 Ok(1) => {
                     /*
@@ -235,9 +260,13 @@ impl JobWorker {
             return self.halt(Some(&job_id), h);
         }
 
-        match self.run_job(&job_id, &control) {
+        let outcome = self.run_job(&job_id, &control);
+        // 先释放自己的租约，再刷新健康态；否则 refresh_idle 会把自己也算成「还在跑」
+        drop(_hold);
+        match outcome {
             Ok(()) => {
-                self.runtime.set_status(WorkerStatus::idle());
+                // 别的 worker 可能还在跑，不能直接写 idle
+                self.runtime.refresh_idle();
                 Tick::Worked
             }
             Err(h) => self.halt(Some(&job_id), h),
@@ -292,6 +321,37 @@ impl JobWorker {
                 return Ok(());
             };
 
+            let cfg = self.load_config(job_id)?;
+            let srcs = parse_texts(&batch.source_text)?;
+
+            /*
+             * **先查缓存，再决定要不要发请求。**
+             *
+             * 缓存是加速层：同一配置下重复翻同一章、取消后重建、失败后新建任务，
+             * 都不该把已经翻过的段落再烧一遍推理。命中缓存不递增 `attempts`——
+             * 那记的是「发过几次请求」，没发就不算。
+             */
+            let (hits, misses) = self.db(|c| Ok(translate::cache_lookup(c, &cfg, &srcs)))?;
+            if misses.is_empty() {
+                // 先把批次提到 running，但不消耗尝试次数
+                if self.db(|c| begin_cached(c, job_id, batch.seq))? == 0 {
+                    continue;
+                }
+                let texts: Vec<String> = hits.into_iter().map(|h| h.unwrap_or_default()).collect();
+                let payload = serde_json::to_string(&texts)
+                    .map_err(|e| Halt::new("internal", format!("译文序列化失败：{e}")))?;
+                if let Err(e) = jobs::validate_translated(&batch.source_text, &payload) {
+                    self.db(|c| fail_batch(c, job_id, batch.seq, "fatal", &e.to_string()))?;
+                    self.emit_state(job_id, Some(batch.seq), None)?;
+                    continue;
+                }
+                let written = self.db(|c| complete_batch(c, job_id, batch.seq, &payload))?;
+                if written {
+                    self.emit_state(job_id, Some(batch.seq), None)?;
+                }
+                continue;
+            }
+
             /*
              * 发送**之前**就把这一笔记上。
              *
@@ -316,13 +376,20 @@ impl JobWorker {
             }
             let attempts: i64 = self.db(|c| batch_attempts(c, job_id, batch.seq))?;
 
-            let cfg = self.load_config(job_id)?;
-            let srcs = parse_texts(&batch.source_text)?;
+            let miss_texts: Vec<String> = misses.iter().map(|&i| srcs[i].clone()).collect();
 
             // 网络请求：全程不持任何锁
-            match translate::translate_strict(&cfg, &srcs) {
+            match translate::translate_strict(&cfg, &miss_texts) {
                 Ok(out) => {
-                    let payload = serde_json::to_string(&out.texts)
+                    let mut full: Vec<String> = hits
+                        .into_iter()
+                        .map(|h| h.unwrap_or_default())
+                        .collect();
+                    for (slot, &idx) in misses.iter().enumerate() {
+                        full[idx] = out.texts.get(slot).cloned().unwrap_or_default();
+                    }
+
+                    let payload = serde_json::to_string(&full)
                         .map_err(|e| Halt::new("internal", format!("译文序列化失败：{e}")))?;
                     /*
                      * 等长校验放在写库之前。
@@ -341,11 +408,11 @@ impl JobWorker {
                         // 任务在这期间被删了：结果丢弃，下一轮开头看见墓碑自删
                         continue;
                     }
-                    // 缓存写在事务外，且失败只记不报（设计 6.4）
-                    let pairs: Vec<(String, String)> = srcs
+                    // 缓存写在事务外，且失败只记不报（设计 6.4）。只写新翻的部分。
+                    let pairs: Vec<(String, String)> = misses
                         .iter()
-                        .cloned()
-                        .zip(out.texts.iter().cloned())
+                        .map(|&idx| (srcs[idx].clone(), full[idx].clone()))
+                        .filter(|(_, dst)| !dst.trim().is_empty())
                         .collect();
                     self.cache_best_effort(&cfg, &pairs);
                     self.emit_state(job_id, Some(batch.seq), None)?;
@@ -518,6 +585,8 @@ impl JobWorker {
             "translate",
             format!("翻译任务停机（{}）：{}", halt.reason, halt.message),
         );
+        // 让所有 worker 都停下：数据库坏了，别的线程继续跑也只会再撞一次
+        self.runtime.mark_halted();
         self.runtime.set_status(WorkerStatus {
             state: WorkerState::Halted,
             job_id: job_id.map(|s| s.to_string()),
@@ -746,6 +815,23 @@ fn begin_attempt(conn: &Connection, job_id: &str, seq: i64) -> rusqlite::Result<
     )
 }
 
+/// 缓存全命中时的“抢占”：把批次从 pending（或可重试的 failed）提到 running，
+/// **不递增 attempts**——那一列记的是「发过几次请求」，没发就不算。
+/// 不先做这一步，`complete_batch` 的 `WHERE status='running'` 会一直落空，
+/// 同一批会被反复选中。
+fn begin_cached(conn: &Connection, job_id: &str, seq: i64) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE translation_job_batches
+            SET status = 'running', updated_at = ?1
+          WHERE job_id = ?2 AND seq = ?3
+            AND (status = 'pending'
+                 OR (status = 'failed'
+                     AND error_class IN ('retryable', 'rate_limited')
+                     AND attempts < 3))",
+        params![now_secs(), job_id, seq],
+    )
+}
+
 fn batch_attempts(conn: &Connection, job_id: &str, seq: i64) -> rusqlite::Result<i64> {
     conn.query_row(
         "SELECT attempts FROM translation_job_batches WHERE job_id = ?1 AND seq = ?2",
@@ -857,6 +943,7 @@ fn parse_texts(raw: &str) -> std::result::Result<Vec<String>, Halt> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::translate::{cache_store, Kind, Mode};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
@@ -1090,6 +1177,94 @@ mod tests {
         serde_json::json!({ "choices": [{ "message": { "content": content } }] }).to_string()
     }
 
+    /// 与 `Fixture::seed_job` 写进快照的配置逐项一致；缓存身份靠它对齐。
+    fn job_cfg(endpoint: &str) -> TranslateConfig {
+        TranslateConfig {
+            endpoint: endpoint.into(),
+            model: "m".into(),
+            target: "简体中文".into(),
+            api_key: String::new(),
+            kind: Kind::Prose,
+            mode: Mode::Fluent,
+        }
+    }
+
+    /// 能同时接多个请求的服务器，记录「同时在途」的峰值。
+    /// 第一个请求最多等 `pair_wait`，看第二个来不来——用来证明两个任务真的并发。
+    struct ConcurrentServer {
+        url: String,
+        hits: Arc<AtomicUsize>,
+        peak: Arc<AtomicUsize>,
+    }
+
+    fn concurrent_server(pair_wait: Duration) -> ConcurrentServer {
+        use std::sync::Condvar;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let pair = Arc::new((Mutex::new(0usize), Condvar::new()));
+
+        let (h, a, p, q) = (
+            Arc::clone(&hits),
+            Arc::clone(&active),
+            Arc::clone(&peak),
+            Arc::clone(&pair),
+        );
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let (h, a, p, q) = (
+                    Arc::clone(&h),
+                    Arc::clone(&a),
+                    Arc::clone(&p),
+                    Arc::clone(&q),
+                );
+                std::thread::spawn(move || {
+                    h.fetch_add(1, AtomicOrdering::SeqCst);
+                    let now = a.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                    p.fetch_max(now, AtomicOrdering::SeqCst);
+                    drain_request(&mut s);
+
+                    {
+                        let (lock, cv) = &*q;
+                        let mut n = lock.lock().unwrap();
+                        *n += 1;
+                        cv.notify_all();
+                        let deadline = Instant::now() + pair_wait;
+                        while *n < 2 {
+                            let left = deadline.saturating_duration_since(Instant::now());
+                            if left.is_zero() {
+                                break;
+                            }
+                            let (guard, _) = cv.wait_timeout(n, left).unwrap();
+                            n = guard;
+                        }
+                    }
+
+                    let body = ok_body(&["乙"]);
+                    let head = format!(
+                        "HTTP/1.1 200 X\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.as_bytes().len()
+                    );
+                    let _ = s.write_all(head.as_bytes());
+                    let _ = s.write_all(body.as_bytes());
+                    let _ = s.flush();
+                    a.fetch_sub(1, AtomicOrdering::SeqCst);
+                });
+            }
+        });
+
+        ConcurrentServer {
+            url: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+            hits,
+            peak,
+        }
+    }
+
     /* ---------------- 正常路径 ---------------- */
 
     #[test]
@@ -1122,6 +1297,65 @@ mod tests {
         let statuses = fx.sink.statuses();
         assert_eq!(statuses.first().map(String::as_str), Some("running"));
         assert_eq!(statuses.last().map(String::as_str), Some("completed"));
+    }
+
+    /// 全命中缓存时不发请求、也不递增 attempts：那记的是「发过几次」。
+    #[test]
+    fn all_cache_hits_complete_without_network() {
+        let fx = Fixture::new();
+        let srv = server(vec![(200, ok_body(&["不该被请求"]))]);
+        fx.seed_job("j1", &srv.url, &[&["第一章"]]);
+        let cfg = job_cfg(&srv.url);
+        {
+            let conn = fx.conn();
+            assert_eq!(
+                cache_store(&conn, &cfg, &[("第一章".into(), "缓存译文".into())]),
+                1
+            );
+        }
+
+        assert_eq!(fx.worker().tick(), Tick::Worked);
+
+        assert_eq!(srv.hits.load(AtomicOrdering::SeqCst), 0, "命中缓存仍发了请求");
+        let (status, attempts, class, text) = fx.batch("j1", 0);
+        assert_eq!(status, "completed");
+        assert_eq!(attempts, 0, "没发请求不该消耗一次尝试");
+        assert_eq!(class, None);
+        assert_eq!(
+            serde_json::from_str::<Vec<String>>(&text.unwrap()).unwrap(),
+            vec!["缓存译文"]
+        );
+        assert_eq!(fx.job_status("j1"), "completed");
+    }
+
+    /// 部分命中：只把未命中的那几条发出去，回来按原下标拼好。
+    #[test]
+    fn partial_cache_hits_send_only_misses() {
+        let fx = Fixture::new();
+        let srv = server(vec![(200, ok_body(&["乙译"]))]);
+        fx.seed_job("j1", &srv.url, &[&["甲", "乙"]]);
+        let cfg = job_cfg(&srv.url);
+        {
+            let conn = fx.conn();
+            cache_store(&conn, &cfg, &[("甲".into(), "甲译".into())]);
+        }
+
+        assert_eq!(fx.worker().tick(), Tick::Worked);
+
+        assert_eq!(srv.hits.load(AtomicOrdering::SeqCst), 1, "只该发未命中的一条");
+        let (status, attempts, _, text) = fx.batch("j1", 0);
+        assert_eq!(status, "completed");
+        assert_eq!(attempts, 1);
+        assert_eq!(
+            serde_json::from_str::<Vec<String>>(&text.unwrap()).unwrap(),
+            vec!["甲译", "乙译"],
+            "命中项与新风项必须按原下标拼回"
+        );
+        let cache: i64 = fx
+            .conn()
+            .query_row("SELECT COUNT(*) FROM translation_cache", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cache, 2);
     }
 
     #[test]
@@ -1456,6 +1690,70 @@ mod tests {
         assert_eq!(r1, Tick::Worked);
         assert_eq!(r2, Tick::Idle, "第二个 worker 不该抢到同一个任务");
         assert_eq!(fx.job_status("j1"), "completed");
+    }
+
+    #[test]
+    fn concurrency_gate_blocks_when_slots_are_full() {
+        let fx = Fixture::new();
+        fx.seed_job("j1", "http://127.0.0.1:1/v1/chat/completions", &[&["a"]]);
+        fx.runtime.set_max_concurrency(1);
+        // 模拟另一个 worker 正持着租约
+        fx.runtime
+            .lifecycle
+            .lock()
+            .insert("held".into(), Instant::now());
+
+        assert_eq!(fx.worker().tick(), Tick::Idle, "没有空位时不该抢任务");
+        assert_eq!(fx.job_status("j1"), "queued", "任务不能被白白抢走");
+    }
+
+    /// 两个任务各一批，交给两个 worker 跑完；返回状态与服务器峰值。
+    fn run_two_jobs(max: usize) -> (String, String, ConcurrentServer) {
+        let fx = Fixture::new();
+        let srv = concurrent_server(Duration::from_millis(1500));
+        fx.seed_job("j1", &srv.url, &[&["a"]]);
+        fx.seed_job("j2", &srv.url, &[&["b"]]);
+        fx.runtime.set_max_concurrency(max);
+
+        let mut threads = Vec::new();
+        for _ in 0..2 {
+            let w = Arc::new(fx.worker());
+            threads.push(std::thread::spawn(move || {
+                for _ in 0..6 {
+                    if w.tick() == Tick::Halted {
+                        break;
+                    }
+                }
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        (fx.job_status("j1"), fx.job_status("j2"), srv)
+    }
+
+    #[test]
+    fn two_jobs_run_in_parallel_when_concurrency_is_two() {
+        let (s1, s2, srv) = run_two_jobs(2);
+        assert_eq!(s1, "completed");
+        assert_eq!(s2, "completed");
+        assert_eq!(srv.hits.load(AtomicOrdering::SeqCst), 2, "两个任务各发一次");
+        assert!(
+            srv.peak.load(AtomicOrdering::SeqCst) >= 2,
+            "并发上限 2 时两个请求应同时在途"
+        );
+    }
+
+    #[test]
+    fn concurrency_one_keeps_jobs_serial() {
+        let (s1, s2, srv) = run_two_jobs(1);
+        assert_eq!(s1, "completed");
+        assert_eq!(s2, "completed");
+        assert_eq!(
+            srv.peak.load(AtomicOrdering::SeqCst),
+            1,
+            "上限 1 时不该有两个请求同时在途"
+        );
     }
 
     #[test]

@@ -62,6 +62,23 @@ export async function translateBatch(
   return invoke<TranslateOutcome>("translate_texts", { texts, config: cfg });
 }
 
+/**
+ * 同样的翻译请求，但**绕过译文缓存**。
+ *
+ * 只给设置页「测试连接」用：缓存里有 `hello` 不代表服务现在活着。
+ * 绕过时后端也不写缓存，避免测试句混进用户正文的译文里。
+ */
+export async function translateBatchUncached(
+  texts: string[],
+  cfg: TranslateConfig = loadConfig(),
+): Promise<TranslateOutcome> {
+  return invoke<TranslateOutcome>("translate_texts", {
+    texts,
+    config: cfg,
+    useCache: false,
+  });
+}
+
 /* ---------------- 本机服务探测 ---------------- */
 
 /** 与 Rust 侧 `probe::ServiceKind` 的 serde 值一致 */

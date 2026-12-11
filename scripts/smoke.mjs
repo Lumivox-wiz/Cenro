@@ -410,6 +410,20 @@ const SCRIPT = String.raw`(async () => {
   }
   check("设置八页", rendered === labels.length, rendered + "/" + labels.length);
 
+  // ---- 翻译页：并发上限可选 1–4 ----
+  [...document.querySelectorAll(".settings-item")]
+    .find((i) => (i.textContent || "").includes("翻译"))
+    ?.click();
+  await sleep(500);
+  const conc = document.querySelector("#tr-concurrency");
+  check(
+    "翻译并发设置",
+    !!conc && conc.options.length === 4,
+    conc ? conc.options.length + " 档" : "没有控件",
+  );
+  document.querySelector(".drawer-crumb")?.click();
+  await sleep(300);
+
   // ---- WebDAV 表单：明文地址要警告，密码框不能回显已存密码 ----
   [...document.querySelectorAll(".settings-item")]
     .find((i) => (i.textContent || "").includes("备份"))

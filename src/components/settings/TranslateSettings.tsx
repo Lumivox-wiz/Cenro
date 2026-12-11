@@ -5,7 +5,7 @@ import {
   loadConfig,
   probeLocalServices,
   secretApi,
-  translateBatch,
+  translateBatchUncached,
   type ProbeHit,
   type SecretState,
 } from "../../lib/translate";
@@ -29,6 +29,7 @@ export const TRANSLATE_RESET: Partial<Prefs> = {
   translateModel: "local",
   translateTarget: "简体中文",
   translateMode: "fluent",
+  translateConcurrency: 1,
 };
 
 /** 常见目标语言。写死几个比让人自由输入更省事，也不至于打错字 */
@@ -56,7 +57,12 @@ export default function TranslateSettings({ prefs, onPrefs }: SectionProps) {
     prefs.translateEndpoint === TRANSLATE_RESET.translateEndpoint &&
     prefs.translateModel === TRANSLATE_RESET.translateModel &&
     prefs.translateTarget === TRANSLATE_RESET.translateTarget &&
-    (prefs.translateMode ?? "fluent") === TRANSLATE_RESET.translateMode;
+    (prefs.translateMode ?? "fluent") === TRANSLATE_RESET.translateMode &&
+    (prefs.translateConcurrency ?? 1) === TRANSLATE_RESET.translateConcurrency;
+  /** 本机地址上开多任务通常不会更快，提示一句但不拦 */
+  const localEndpoint = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])[:/]/.test(
+    prefs.translateEndpoint.trim(),
+  );
 
   // 「配没配 Key」在后端，取一次就够；保存/清除后自己再刷新
   useEffect(() => {
@@ -72,7 +78,7 @@ export default function TranslateSettings({ prefs, onPrefs }: SectionProps) {
     setTesting(true);
     setResult(null);
     try {
-      const out = await translateBatch(["hello"], loadConfig("plain"));
+      const out = await translateBatchUncached(["hello"], loadConfig("plain"));
       const text = out.texts[0]?.trim();
       setResult(
         text
@@ -275,6 +281,31 @@ export default function TranslateSettings({ prefs, onPrefs }: SectionProps) {
         <div className="field-hint">
           风格只改措辞。正文、气泡、文档的形体差异由每种格式自己决定，不用在这里选。
         </div>
+
+        <label className="field-label" htmlFor="tr-concurrency">
+          同时翻译的任务数
+        </label>
+        <select
+          id="tr-concurrency"
+          className="input"
+          value={prefs.translateConcurrency ?? 1}
+          onChange={(e) => onPrefs({ translateConcurrency: Number(e.target.value) })}
+        >
+          {[1, 2, 3, 4].map((n) => (
+            <option key={n} value={n}>
+              {n} 个{n === 1 ? "（推荐：本机模型）" : ""}
+            </option>
+          ))}
+        </select>
+        <div className="field-hint">
+          多个章节任务并行，单个任务内部仍按批串行。本机 7B 模型建议保持 1（并发会抢显存），
+          云端 API 可设 2–4。
+        </div>
+        {localEndpoint && (prefs.translateConcurrency ?? 1) > 1 && (
+          <div className="field-hint">
+            当前填的是本机地址：多任务并发通常会排队，反而更容易触发超时。
+          </div>
+        )}
 
         <label className="field-label" htmlFor="tr-key">
           API Key

@@ -1,0 +1,89 @@
+{
+  "note": "原创短句，仅用于翻译质量回归。人工按 1–5 分评分；样本越短越能暴露术语与语气问题。",
+  "cases": [
+    {
+      "id": "jp-prose-fluent",
+      "label": "日文正文 → 中文（通顺）",
+      "target": "简体中文",
+      "kind": "prose",
+      "mode": "fluent",
+      "items": [
+        "朝の列車はいつも静かだ。窓の外を流れる田んぼの色が、昨日より少しだけ濃くなっていた。",
+        "彼女は本を閉じ、しおりを挟んだ指で窓に触れた。遠くの駅名が、霧の向こうで小さく光っている。"
+      ],
+      "expect": "保持两段，不合并；时态与景物描写不要压成对话体。"
+    },
+    {
+      "id": "en-prose-fluent",
+      "label": "英文正文 → 中文（通顺）",
+      "target": "简体中文",
+      "kind": "prose",
+      "mode": "fluent",
+      "items": [
+        "Rain had been falling since noon. The station clock was three minutes slow, and nobody seemed to care.",
+        "She folded the letter twice and put it back into her coat pocket, as if the words might change if she read them again."
+      ],
+      "expect": "两段独立；第二段的 as if 从句不要丢。"
+    },
+    {
+      "id": "jp-bubble-fluent",
+      "label": "日文漫画气泡 → 中文（通顺）",
+      "target": "简体中文",
+      "kind": "bubble",
+      "mode": "fluent",
+      "items": ["おい、待てよ！", "……間に合わない。", "そこをどいてくれ。", "はぁ、またかよ。"],
+      "expect": "短句、口语；一条一句，不要合成一段。"
+    },
+    {
+      "id": "en-bubble-fluent",
+      "label": "英文漫画气泡 → 中文（通顺）",
+      "target": "简体中文",
+      "kind": "bubble",
+      "mode": "fluent",
+      "items": ["Wait!", "Not again.", "We're out of time.", "Move."],
+      "expect": "保持四条；不要解释语气词。"
+    },
+    {
+      "id": "jp-names-literary",
+      "label": "日文正文 · 人名与称谓 → 中文（文学）",
+      "target": "简体中文",
+      "kind": "prose",
+      "mode": "literary",
+      "items": [
+        "佐藤は鈴木の肩を軽く叩いた。彼は振り向かず、ただ「ああ」と答えた。",
+        "「お前、まだ彼女のことを……」と佐藤が言いかけると、鈴木は首を横に振った。"
+      ],
+      "expect": "佐藤 / 铃木（或统一译名）前后一致；「彼」指代清楚。"
+    },
+    {
+      "id": "ja-doc-plain",
+      "label": "日文说明文字 → 中文（文档）",
+      "target": "简体中文",
+      "kind": "plain",
+      "mode": "fluent",
+      "items": ["手順 1: 電源を切る。", "手順 2: カバーを外す。", "注意: 部品番号 A-12 は高温になる。"],
+      "expect": "保留「手顺 / 步骤」编号与 A-12；不要改写成段落。"
+    },
+    {
+      "id": "zh-en-fluent",
+      "label": "中文正文 → 英文（通顺）",
+      "target": "English",
+      "kind": "prose",
+      "mode": "fluent",
+      "items": [
+        "雨从午后一直下到傍晚，站台上的钟慢了三分钟，却没有人去调。",
+        "她把信折了两折，放回大衣口袋，仿佛再读一遍，那些字就会改变。"
+      ],
+      "expect": "英文语序与搭配；这正是旧提示词写死「中文表达习惯」时最容易退化的样本。"
+    },
+    {
+      "id": "zh-ja-literary",
+      "label": "中文正文 → 日文（文学）",
+      "target": "日本語",
+      "kind": "prose",
+      "mode": "literary",
+      "items": ["旧书店的猫趴在账本上，尾巴一甩一甩，像是在替老板数着今天的客人。"],
+      "expect": "保留拟人语气与节奏；不要译成说明文。"
+    }
+  ]
+}

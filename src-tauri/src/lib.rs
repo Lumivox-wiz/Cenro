@@ -370,7 +370,10 @@ pub fn run() {
                 data_dir,
             ));
             match jobs_worker::JobWorker::spawn(worker) {
-                Ok(_) => logging::info("translate", "翻译执行器已启动"),
+                Ok(handles) => logging::info(
+                    "translate",
+                    format!("翻译执行器已启动（{} 个线程，默认并发 1）", handles.len()),
+                ),
                 Err(e) => logging::failure("translate", "翻译执行器起不来", &e),
             }
 
@@ -487,7 +490,9 @@ pub fn run() {
             commands::act_on_translation_job,
             commands::delete_translation_job,
             commands::translation_job_text,
+            commands::translation_chapter_text,
             commands::get_translation_worker_status,
+            commands::set_translation_concurrency,
             commands::secret_set,
             commands::secret_state,
             commands::secret_clear,

@@ -479,6 +479,11 @@ pub struct DeleteOutcome {
     pub cancelling: bool,
 }
 
+/// 同时执行的任务数上限。worker 线程池按它开满，实际并发由设置决定（默认 1）。
+///
+/// 单个任务内部仍然串行：一个任务跑完一批再跑下一批，并发发生在任务之间。
+pub const MAX_CONCURRENCY: usize = 4;
+
 /// worker 健康状态。见设计 5.5：事件是即时通知、不留历史，
 /// 所以还要一个能随时查的内存态，免得前端错过事件后永远以为「还在跑」。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -599,6 +604,10 @@ pub struct JobRuntime {
     /// 就收到通知时，代数已经变了，它醒来后不会把「已经发生过的事」再等一遍。
     signal: std::sync::Mutex<u64>,
     wake: std::sync::Condvar,
+    /// 同时执行的任务数上限。默认 1：本机 7B 并发两路只会互相抢显存。
+    max_concurrency: std::sync::atomic::AtomicUsize,
+    /// 数据库级故障后置位：所有 worker 线程停止取新任务。
+    halted: std::sync::atomic::AtomicBool,
 }
 
 /// 暂停与取消是两件事，所以是两个旗子，不是一个「停」。
@@ -662,6 +671,8 @@ impl JobRuntime {
             controls: std::sync::Mutex::new(std::collections::HashMap::new()),
             signal: std::sync::Mutex::new(0),
             wake: std::sync::Condvar::new(),
+            max_concurrency: std::sync::atomic::AtomicUsize::new(1),
+            halted: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -677,6 +688,60 @@ impl JobRuntime {
             Ok(mut s) => *s = status,
             Err(e) => *e.into_inner() = status,
         }
+    }
+
+    /// 当前允许同时跑几个任务。永远落在 1..=MAX_CONCURRENCY。
+    pub fn max_concurrency(&self) -> usize {
+        self.max_concurrency
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .clamp(1, MAX_CONCURRENCY)
+    }
+
+    /// 改并发上限并叫醒休眠的 worker。调低不会中断在跑的任务，
+    /// 只是不再抢新的，等租约降到上限以下。
+    pub fn set_max_concurrency(&self, n: usize) {
+        self.max_concurrency.store(
+            n.clamp(1, MAX_CONCURRENCY),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.notify();
+    }
+
+    /// 当前持租约（正在跑）的任务数。
+    pub fn active_jobs(&self) -> usize {
+        self.lifecycle.lock().len()
+    }
+
+    pub fn is_halted(&self) -> bool {
+        self.halted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// 数据库级故障：所有 worker 一起停，不再取新任务。
+    pub fn mark_halted(&self) {
+        self.halted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // 叫醒睡着的线程，让它们看到 halted 后退出
+        self.notify();
+    }
+
+    /// 一个 worker 收工后刷新健康态：还有别的任务在跑时保持 running。
+    /// 多 worker 下，一个任务结束不能把面板写成「翻译停了」。
+    pub fn refresh_idle(&self) {
+        // 已经停机就保持 halted：别的 worker 收尾不能把状态覆盖回 idle
+        if self.is_halted() {
+            return;
+        }
+        let leases = self.lifecycle.lock();
+        if leases.is_empty() {
+            self.set_status(WorkerStatus::idle());
+            return;
+        }
+        self.set_status(WorkerStatus {
+            state: WorkerState::Running,
+            job_id: leases.keys().next().cloned(),
+            reason: None,
+            message: None,
+        });
     }
 
     /// 登记控制块。**必须与「抢到任务」在同一个生命周期临界区里**，
@@ -881,38 +946,47 @@ pub struct BatchText {
     pub translated: Vec<String>,
 }
 
-/// 取一个任务的批次文本（按 seq 升序）。
+/// 某一章当前应显示的译文：任务 id + 该章的批次。
 ///
-/// `since_seq` 只返回序号更大的批次：正文内嵌译文每译完一批就要重取一次，
-/// 整本几百批时全量传输会把 IPC 变成瓶颈。
-///
-/// 解析失败的行给空数组而不是整条报错：库里存的是当初写入的 JSON，
-/// 真坏了也应当让别的批次照常读出来，而不是整本书的译文一起打不开。
-pub fn job_text(
+/// 正文内嵌按章取，而不是整本书只认一个任务：每章是独立任务，
+/// 翻第 2 章时不能让第 1 章的译文整体消失。
+#[derive(Debug, Clone, Serialize)]
+pub struct ChapterTranslation {
+    pub job_id: String,
+    pub batches: Vec<BatchText>,
+}
+
+/// 某任务（可选限定某章）的批次文本。
+fn batches_between(
     conn: &Connection,
     job_id: &str,
+    chapter_ref: Option<&str>,
     since_seq: Option<i64>,
 ) -> Result<Vec<BatchText>> {
-    // 不存在要报错，而不是返回空列表（前端会显示成「还没有译文」）
-    read_status(conn, job_id)?;
-
     let mut stmt = conn.prepare(
         "SELECT seq, status, chapter_ref, block_index, error_class, last_error,
                 source_text, translated_text
-           FROM translation_job_batches WHERE job_id = ?1 AND seq > ?2 ORDER BY seq",
+           FROM translation_job_batches
+          WHERE job_id = ?1
+            AND (?2 IS NULL OR chapter_ref = ?2)
+            AND seq > ?3
+          ORDER BY seq",
     )?;
-    let rows = stmt.query_map(params![job_id, since_seq.unwrap_or(i64::MIN)], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, Option<String>>(2)?,
-            r.get::<_, Option<i64>>(3)?,
-            r.get::<_, Option<String>>(4)?,
-            r.get::<_, Option<String>>(5)?,
-            r.get::<_, String>(6)?,
-            r.get::<_, Option<String>>(7)?,
-        ))
-    })?;
+    let rows = stmt.query_map(
+        params![job_id, chapter_ref, since_seq.unwrap_or(i64::MIN)],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, Option<String>>(7)?,
+            ))
+        },
+    )?;
 
     let mut out = Vec::new();
     for row in rows {
@@ -930,6 +1004,79 @@ pub fn job_text(
         });
     }
     Ok(out)
+}
+
+/// 取一个任务的批次文本（按 seq 升序）。
+///
+/// `since_seq` 只返回序号更大的批次：正文内嵌译文每译完一批就要重取一次，
+/// 整本几百批时全量传输会把 IPC 变成瓶颈。
+///
+/// 解析失败的行给空数组而不是整条报错：库里存的是当初写入的 JSON，
+/// 真坏了也应当让别的批次照常读出来，而不是整本书的译文一起打不开。
+pub fn job_text(
+    conn: &Connection,
+    job_id: &str,
+    since_seq: Option<i64>,
+) -> Result<Vec<BatchText>> {
+    // 不存在要报错，而不是返回空列表（前端会显示成「还没有译文」）
+    read_status(conn, job_id)?;
+    batches_between(conn, job_id, None, since_seq)
+}
+
+/// 正文内嵌要显示的译文：**该章最新的、至少译完一批的、配置匹配的任务**。
+///
+/// 选择规则（与前端显示同一套语义）：
+///
+/// 1. 只看这本书、未删除、仍可能产生译文的四个状态；
+/// 2. 必须在该 `chapter_ref` 上已有 `completed` 批次——新任务刚建还没译完时，
+///    继续显示上一份，而不是让整章译文消失；
+/// 3. 按 `created_at DESC, id DESC` 取最新；
+/// 4. 若调用方给了 `target / kind / mode`，只取配置相同的任务。用户切到英文后，
+///    内嵌不该继续显示旧中文；要读旧译文请去任务面板。
+///
+/// `since_seq` 只裁剪返回的批次，不参与“选哪个任务”。
+pub fn chapter_text(
+    conn: &Connection,
+    book_id: &str,
+    chapter_ref: &str,
+    target: Option<&str>,
+    kind: Option<&str>,
+    mode: Option<&str>,
+    since_seq: Option<i64>,
+) -> Result<Option<ChapterTranslation>> {
+    let mut stmt = conn.prepare(
+        "SELECT j.id, j.config_json
+           FROM translation_jobs j
+          WHERE j.book_id = ?1 AND j.deleted_at IS NULL
+            AND j.status IN ('queued', 'running', 'paused', 'completed')
+            AND EXISTS (
+                  SELECT 1 FROM translation_job_batches b
+                   WHERE b.job_id = j.id
+                     AND b.chapter_ref = ?2
+                     AND b.status = 'completed')
+          ORDER BY j.created_at DESC, j.id DESC",
+    )?;
+    let rows = stmt.query_map(params![book_id, chapter_ref], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+
+    for row in rows {
+        let (id, config) = row?;
+        let snap: ConfigSnapshot = match serde_json::from_str(&config) {
+            Ok(s) => s,
+            // 一条坏快照不该让整本书的内嵌译文都读不出来
+            Err(_) => continue,
+        };
+        if !config_matches(&snap, target, kind, mode) {
+            continue;
+        }
+        let batches = batches_between(conn, &id, Some(chapter_ref), since_seq)?;
+        return Ok(Some(ChapterTranslation {
+            job_id: id,
+            batches,
+        }));
+    }
+    Ok(None)
 }
 
 fn lenient_array(raw: &str) -> Vec<String> {
@@ -973,15 +1120,30 @@ pub fn get(conn: &Connection, id: &str) -> Result<JobDetail> {
 }
 
 /// 任务列表。默认不含墓碑（用户已经点过删除的行）。
+///
+/// 计数与任务行在**同一条 SQL** 里聚合：原来每个任务再查一次 `summary`
+/// （里面还有两个相关子查询），N 个任务就是 N+1 次查询。
 pub fn list(conn: &Connection, book_id: Option<&str>) -> Result<Vec<JobSummary>> {
-    let sql = "SELECT id FROM translation_jobs
-                WHERE deleted_at IS NULL AND (?1 IS NULL OR book_id = ?1)
-                ORDER BY created_at DESC, id DESC";
-    let mut stmt = conn.prepare(sql)?;
-    let ids = stmt.query_map(params![book_id], |r| r.get::<_, String>(0))?;
+    let mut stmt = conn.prepare(
+        "SELECT j.id, j.book_id, j.task_type, j.status, j.scope_key, j.total_batches,
+                j.created_at, j.updated_at, j.started_at, j.finished_at,
+                j.last_error, j.error_class,
+                COALESCE(c.completed, 0), COALESCE(c.failed, 0)
+           FROM translation_jobs j
+           LEFT JOIN (
+                 SELECT job_id,
+                        SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed,
+                        SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed
+                   FROM translation_job_batches
+                  GROUP BY job_id
+           ) c ON c.job_id = j.id
+          WHERE j.deleted_at IS NULL AND (?1 IS NULL OR j.book_id = ?1)
+          ORDER BY j.created_at DESC, j.id DESC",
+    )?;
+    let rows = stmt.query_map(params![book_id], summary_row)?;
     let mut out = Vec::new();
-    for id in ids {
-        out.push(summary(conn, &id?)?);
+    for row in rows {
+        out.push(row?.into_summary()?);
     }
     Ok(out)
 }
@@ -1216,6 +1378,66 @@ pub fn config_of(
     })
 }
 
+/// `JobSummary` 的原始列。状态先按字符串取，再统一 `parse`，
+/// 这样同一条映射既能给单任务用，也能给列表用。
+struct SummaryRow {
+    id: String,
+    book_id: String,
+    task_type: String,
+    status: String,
+    scope_key: String,
+    total: i64,
+    created_at: i64,
+    updated_at: i64,
+    started_at: Option<i64>,
+    finished_at: Option<i64>,
+    last_error: Option<String>,
+    error_class: Option<String>,
+    completed: i64,
+    failed: i64,
+}
+
+impl SummaryRow {
+    fn into_summary(self) -> Result<JobSummary> {
+        Ok(JobSummary {
+            id: self.id,
+            book_id: self.book_id,
+            task_type: self.task_type,
+            status: JobStatus::parse(&self.status)?,
+            scope_key: self.scope_key,
+            total: self.total,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            started_at: self.started_at,
+            finished_at: self.finished_at,
+            last_error: self.last_error,
+            error_class: self.error_class,
+            completed: self.completed,
+            failed: self.failed,
+        })
+    }
+}
+
+/// 列顺序必须与 `summary` / `list` 的 SELECT 完全一致。
+fn summary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SummaryRow> {
+    Ok(SummaryRow {
+        id: r.get(0)?,
+        book_id: r.get(1)?,
+        task_type: r.get(2)?,
+        status: r.get(3)?,
+        scope_key: r.get(4)?,
+        total: r.get(5)?,
+        created_at: r.get(6)?,
+        updated_at: r.get(7)?,
+        started_at: r.get(8)?,
+        finished_at: r.get(9)?,
+        last_error: r.get(10)?,
+        error_class: r.get(11)?,
+        completed: r.get(12)?,
+        failed: r.get(13)?,
+    })
+}
+
 pub(crate) fn summary(conn: &Connection, id: &str) -> Result<JobSummary> {
     let row = conn
         .query_row(
@@ -1228,44 +1450,12 @@ pub(crate) fn summary(conn: &Connection, id: &str) -> Result<JobSummary> {
                       WHERE b.job_id = j.id AND b.status = 'failed')
                FROM translation_jobs j WHERE j.id = ?1",
             params![id],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, i64>(6)?,
-                    r.get::<_, i64>(7)?,
-                    r.get::<_, Option<i64>>(8)?,
-                    r.get::<_, Option<i64>>(9)?,
-                    r.get::<_, Option<String>>(10)?,
-                    r.get::<_, Option<String>>(11)?,
-                    r.get::<_, i64>(12)?,
-                    r.get::<_, i64>(13)?,
-                ))
-            },
+            summary_row,
         )
         .optional()?
         .ok_or_else(|| AppError::Other("任务不存在".to_string()))?;
 
-    Ok(JobSummary {
-        id: row.0,
-        book_id: row.1,
-        task_type: row.2,
-        status: JobStatus::parse(&row.3)?,
-        scope_key: row.4,
-        total: row.5,
-        created_at: row.6,
-        updated_at: row.7,
-        started_at: row.8,
-        finished_at: row.9,
-        last_error: row.10,
-        error_class: row.11,
-        completed: row.12,
-        failed: row.13,
-    })
+    row.into_summary()
 }
 
 /// 落进 `config_json` 的快照：**没有 `api_key`**。
@@ -1289,6 +1479,19 @@ impl From<&TranslateConfig> for ConfigSnapshot {
             mode: cfg.mode,
         }
     }
+}
+
+/// 内嵌译文只看「翻成什么样」，不看「谁翻的」：endpoint / model 换过之后
+/// 继续读旧译文是正常用法；目标语言、场景、风格不同则是另一份译文。
+fn config_matches(
+    snap: &ConfigSnapshot,
+    target: Option<&str>,
+    kind: Option<&str>,
+    mode: Option<&str>,
+) -> bool {
+    target.is_none_or(|t| snap.target == t.trim())
+        && kind.is_none_or(|k| snap.kind.as_str() == k)
+        && mode.is_none_or(|m| snap.mode.as_str() == m)
 }
 
 /// 导出双语 EPUB 时的配置身份：决定「哪些任务的译文能混进同一本书」。
@@ -1511,6 +1714,61 @@ mod tests {
                 prompt_version, total_batches, created_at, updated_at)
              VALUES (?1, ?2, 'novel', ?3, 'all', ?4, '{}', 2, 1, 0, 0)",
             params![id, book, status.as_str(), hash],
+        )
+        .unwrap();
+    }
+
+    /// 一章一条任务 + 至少一批，用来验「按章节选任务」。
+    fn add_chapter_job(
+        conn: &Connection,
+        id: &str,
+        book: &str,
+        status: JobStatus,
+        created_at: i64,
+        target: &str,
+        chapter_ref: &str,
+        completed: bool,
+    ) {
+        let config = serde_json::json!({
+            "endpoint": "http://127.0.0.1:5001/v1/chat/completions",
+            "model": "m",
+            "target": target,
+            "kind": "prose",
+            "mode": "fluent",
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO translation_jobs
+               (id, book_id, task_type, status, scope_key, config_hash, config_json,
+                prompt_version, total_batches, created_at, updated_at)
+             VALUES (?1, ?2, 'novel', ?3, 'all', ?4, ?5, 3, 1, ?6, ?6)",
+            params![id, book, status.as_str(), id, config, created_at],
+        )
+        .unwrap();
+        add_chapter_batch(conn, id, 0, chapter_ref, completed);
+    }
+
+    fn add_chapter_batch(
+        conn: &Connection,
+        job: &str,
+        seq: i64,
+        chapter_ref: &str,
+        completed: bool,
+    ) {
+        let translated = if completed { Some("[\"译文\"]") } else { None };
+        conn.execute(
+            "INSERT INTO translation_job_batches
+               (job_id, seq, status, chapter_ref, block_index, source_hash,
+                source_text, translated_text, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, '[\"原文\"]', ?6, 0)",
+            params![
+                job,
+                seq,
+                if completed { "completed" } else { "pending" },
+                chapter_ref,
+                format!("{job}-{seq}"),
+                translated
+            ],
         )
         .unwrap();
     }
@@ -2214,6 +2472,36 @@ mod tests {
         assert!(get(&conn, &a.job.id).is_ok());
     }
 
+    /// 列表的聚合计数必须与单任务 `summary` 完全一致：前者是 JOIN，后者是相关子查询。
+    #[test]
+    fn list_counts_match_per_job_summary() {
+        let conn = conn_with_book("b1");
+        add_job(&conn, "j1", "b1", JobStatus::Completed, "h1");
+        add_job(&conn, "j2", "b1", JobStatus::Running, "h2");
+        conn.execute(
+            "UPDATE translation_jobs SET total_batches = 2 WHERE id IN ('j1', 'j2')",
+            [],
+        )
+        .unwrap();
+        seed_batch(&conn, "j1", 0, "completed", 1);
+        seed_batch(&conn, "j1", 1, "failed", 1);
+        seed_batch(&conn, "j2", 0, "completed", 1);
+        seed_batch(&conn, "j2", 1, "pending", 0);
+
+        let rows = list(&conn, Some("b1")).unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            let one = summary(&conn, &row.id).unwrap();
+            assert_eq!(row.total, one.total);
+            assert_eq!(row.completed, one.completed);
+            assert_eq!(row.failed, one.failed);
+        }
+        let j1 = rows.iter().find(|j| j.id == "j1").unwrap();
+        assert_eq!((j1.completed, j1.failed), (1, 1));
+        let j2 = rows.iter().find(|j| j.id == "j2").unwrap();
+        assert_eq!((j2.completed, j2.failed), (1, 0));
+    }
+
     /// 删书闸门：**查询不过滤 `deleted_at`**，墓碑也是这本书的任务，必须参与判定。
     /// 上一版就是因为过滤了它，第二次删书会绕过墓碑直接级联。
     #[test]
@@ -2363,6 +2651,103 @@ mod tests {
         let tail = job_text(&conn, "j1", Some(0)).unwrap();
         assert_eq!(tail.len(), 1);
         assert_eq!(tail[0].seq, 1);
+    }
+
+    /// 内嵌译文按章选任务：翻下一章时，上一章的索引不能被整本书的“最新任务”覆盖。
+    #[test]
+    fn chapter_text_prefers_latest_job_that_completed_this_chapter() {
+        let conn = conn_with_book("b1");
+        let href = "href:c1.xhtml";
+        add_chapter_job(&conn, "old", "b1", JobStatus::Completed, 10, "简体中文", href, true);
+        // 更新的任务刚建、还没译完：不能让整章译文消失
+        add_chapter_job(&conn, "new-empty", "b1", JobStatus::Running, 30, "简体中文", href, false);
+
+        let got = chapter_text(
+            &conn,
+            "b1",
+            href,
+            Some("简体中文"),
+            Some("prose"),
+            Some("fluent"),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(got.job_id, "old", "没有已完成批次的新任务不该顶掉旧译文");
+
+        // 新任务译完第一批后接管
+        add_chapter_job(&conn, "new", "b1", JobStatus::Running, 20, "简体中文", href, true);
+        let got = chapter_text(&conn, "b1", href, Some("简体中文"), None, None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.job_id, "new");
+    }
+
+    /// 目标语言不同就是另一份译文：切到英文后内嵌不能继续显示旧中文。
+    #[test]
+    fn chapter_text_isolates_target_language() {
+        let conn = conn_with_book("b1");
+        let href = "href:c1.xhtml";
+        add_chapter_job(&conn, "zh", "b1", JobStatus::Completed, 10, "简体中文", href, true);
+        add_chapter_job(&conn, "en", "b1", JobStatus::Completed, 20, "English", href, true);
+
+        let zh = chapter_text(&conn, "b1", href, Some("简体中文"), None, None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(zh.job_id, "zh");
+        let en = chapter_text(&conn, "b1", href, Some("English"), None, None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(en.job_id, "en");
+        // 不传配置时取最新
+        let any = chapter_text(&conn, "b1", href, None, None, None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(any.job_id, "en");
+    }
+
+    #[test]
+    fn chapter_text_ignores_failed_jobs_and_supports_since_seq() {
+        let conn = conn_with_book("b1");
+        let href = "href:c1.xhtml";
+        add_chapter_job(&conn, "ok", "b1", JobStatus::Completed, 10, "简体中文", href, true);
+        add_chapter_batch(&conn, "ok", 1, href, true);
+        // 更晚但已失败：不能遮蔽已完成的那份
+        add_chapter_job(&conn, "bad", "b1", JobStatus::Failed, 30, "简体中文", href, true);
+
+        let got = chapter_text(
+            &conn,
+            "b1",
+            href,
+            Some("简体中文"),
+            Some("prose"),
+            Some("fluent"),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(got.job_id, "ok");
+        assert_eq!(got.batches.len(), 2);
+
+        let tail = chapter_text(
+            &conn,
+            "b1",
+            href,
+            Some("简体中文"),
+            Some("prose"),
+            Some("fluent"),
+            Some(0),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tail.job_id, "ok");
+        assert_eq!(tail.batches.len(), 1);
+        assert_eq!(tail.batches[0].seq, 1);
+
+        // 没有任务时返回 None，而不是报错
+        assert!(chapter_text(&conn, "b1", "href:missing.xhtml", None, None, None, None)
+            .unwrap()
+            .is_none());
     }
 
     /* ---------------- 启动恢复（P1.2.4） ---------------- */
@@ -2621,5 +3006,15 @@ mod tests {
             .unwrap();
         assert_eq!(status, "completed");
         assert_eq!(text.as_deref(), Some(r#"["甲"]"#));
+    }
+
+    #[test]
+    fn concurrency_defaults_to_one_and_clamps() {
+        let rt = JobRuntime::new();
+        assert_eq!(rt.max_concurrency(), 1, "默认必须串行，本机模型并发只会抢显存");
+        rt.set_max_concurrency(0);
+        assert_eq!(rt.max_concurrency(), 1);
+        rt.set_max_concurrency(99);
+        assert_eq!(rt.max_concurrency(), MAX_CONCURRENCY);
     }
 }

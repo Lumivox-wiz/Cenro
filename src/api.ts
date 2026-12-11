@@ -152,9 +152,11 @@ export interface CacheReport {
   comic: number;
   epub: number;
   covers: number;
+  /** 译文缓存条数（不是字节）；翻译任务本身不受清理影响 */
+  translation_rows: number;
 }
 
-/** 缓存统计与清理。kind: comic | epub | covers | all */
+/** 缓存统计与清理。kind: comic | epub | covers | translation | all */
 export interface CoverReport {
   rebuilt: number;
   failed: number;
@@ -495,6 +497,12 @@ export interface JobBatchText {
   translated: string[];
 }
 
+/** 某一章当前应显示的译文：该章最新的、已译完至少一批的、配置匹配的任务 */
+export interface ChapterTranslation {
+  job_id: string;
+  batches: JobBatchText[];
+}
+
 export const jobApi = {
   create: (input: CreateJobInput) => invoke<CreateJobOutcome>("create_translation_job", { input }),
   get: (id: string) => invoke<JobDetail>("get_translation_job", { id }),
@@ -505,9 +513,30 @@ export const jobApi = {
     invoke<JobSummary>("act_on_translation_job", { id, action }),
   remove: (id: string) => invoke<JobDeleteOutcome>("delete_translation_job", { id }),
   worker: () => invoke<WorkerStatus>("get_translation_worker_status"),
+  /** 同时翻译的任务数（1–4）。不中断在跑的任务，只影响之后抢新任务的节奏 */
+  setConcurrency: (max: number) =>
+    invoke<void>("set_translation_concurrency", { max }),
   /** 逐批原文与译文。`sinceSeq` 只取序号更大的批次，正文内嵌译文按增量刷新 */
   text: (id: string, sinceSeq?: number) =>
     invoke<JobBatchText[]>("translation_job_text", { id, sinceSeq }),
+  /**
+   * 某一章正文内嵌的译文。按章取，不按整本书只认一个任务；
+   * `cfg` 用来隔离目标语言 / 场景 / 风格，没有匹配任务时返回 null。
+   */
+  chapterText: (
+    bookId: string,
+    chapterRef: string,
+    cfg: Pick<TranslateConfig, "target" | "kind" | "mode">,
+    sinceSeq?: number,
+  ) =>
+    invoke<ChapterTranslation | null>("translation_chapter_text", {
+      bookId,
+      chapterRef,
+      target: cfg.target,
+      kind: cfg.kind,
+      mode: cfg.mode,
+      sinceSeq,
+    }),
   /** 把这本书所有任务里译完的批次汇成一本双语 EPUB，写到用户挑的目录 */
   exportBilingual: (jobId: string, dir: string) =>
     invoke<BilingualExportReport>("export_bilingual_epub", { jobId, dir }),

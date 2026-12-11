@@ -14,7 +14,8 @@
     "prebuild": "node scripts/check-css.mjs && node scripts/copy-pdfjs-assets.mjs",
     "check:css": "node scripts/check-css.mjs",
     "check:contrast": "node scripts/check-contrast.mjs",
-    "smoke": "node scripts/smoke.mjs"
+    "smoke": "node scripts/smoke.mjs",
+    "eval:translation": "node scripts/eval-translation.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

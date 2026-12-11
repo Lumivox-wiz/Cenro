@@ -36,6 +36,7 @@ export default function LibrarySettings({
   onToast,
 }: Props) {
   const [clearing, setClearing] = useState(false);
+  const [clearingTranslation, setClearingTranslation] = useState(false);
   const [rebuilding, setRebuilding] = useState(false);
 
   const clearCache = useCallback(async () => {
@@ -48,6 +49,20 @@ export default function LibrarySettings({
       onToast(errorText(e), "danger");
     } finally {
       setClearing(false);
+    }
+  }, [onCacheChange, onToast]);
+
+  /** 译文缓存是翻译加速层，与解压缓存分开清；任务里的译文不受影响 */
+  const clearTranslationCache = useCallback(async () => {
+    setClearingTranslation(true);
+    try {
+      const removed = await cacheApi.clear("translation");
+      onCacheChange();
+      onToast(`已清理 ${removed} 条译文缓存（翻译任务不受影响）`);
+    } catch (e) {
+      onToast(errorText(e), "danger");
+    } finally {
+      setClearingTranslation(false);
     }
   }, [onCacheChange, onToast]);
 
@@ -184,6 +199,12 @@ export default function LibrarySettings({
           <span className="field-label">封面缩略图</span>
           <span className="field-value">{cache ? formatSize(cache.covers) : "—"}</span>
         </div>
+        <div className="field-row">
+          <span className="field-label">译文缓存</span>
+          <span className="field-value">
+            {cache ? `${cache.translation_rows} 条` : "—"}
+          </span>
+        </div>
 
         <div className="option-group">
           <button
@@ -193,6 +214,14 @@ export default function LibrarySettings({
           >
             <Trash2 size={16} strokeWidth={2} />
             清理解压缓存
+          </button>
+          <button
+            className="btn btn-secondary"
+            onClick={() => void clearTranslationCache()}
+            disabled={clearingTranslation || !cache || cache.translation_rows === 0}
+          >
+            <Trash2 size={16} strokeWidth={2} />
+            {clearingTranslation ? "清理中…" : "清理译文缓存"}
           </button>
           <button
             className="btn btn-secondary"
@@ -206,6 +235,7 @@ export default function LibrarySettings({
         <div className="field-hint">
           书籍本身不受影响。「重建封面」会重新从每本书里提取首图；启动时自动裁剪缓存：
           先清掉已移出书库的记录，再把单个目录压到 1.5GB 以内。
+          清理译文缓存只删加速层，已完成的翻译任务与正文译文都保留。
         </div>
       </section>
     </>

@@ -28,7 +28,10 @@ use crate::error::{AppError, Result};
 /// v2：提示词从「漫画气泡专用」拆成「场景 × 风格」两个维度。
 /// 旧条目全部作废是有意的——v1 的译文全是按气泡短句的口吻压出来的，
 /// 拿它去喂正文段落只会更难读。
-pub const PROMPT_VERSION: i64 = 2;
+///
+/// v3：「通顺」从写死「以中文的表达习惯为准」改为跟随目标语言。
+/// 设置页允许 English / 日本語，旧措辞会让英文目标也按中文语序改写。
+pub const PROMPT_VERSION: i64 = 3;
 
 /// 单次请求最多塞多少行。7B 级模型一次给太多行会开始「合并同类项」，
 /// 20 行是实测里还能保持一一对应的上限。
@@ -538,16 +541,20 @@ fn wait_for(f: &Flight, limit: Duration) -> Option<String> {
 
 /// 归我翻的那几条。`Drop` 负责收尾——**请求失败那条路也必须是干净的**，
 /// 否则等待方会一直挂到超时。
+///
+/// `entries` 里带的是它在 `mine` 中的槽位。发布结果必须按槽位取：
+/// 等待方超时/放弃后也会被追加进 `mine`，按 entries 下标取会把
+/// 另一句的译文发给等待方。
 #[derive(Default)]
 struct Owned {
-    entries: Vec<(String, Arc<Flight>)>,
+    entries: Vec<(usize, String, Arc<Flight>)>,
 }
 
 impl Owned {
     fn publish(&self, results: &[String]) {
-        for (i, (_, f)) in self.entries.iter().enumerate() {
-            if let Ok(mut slot) = f.slot.lock() {
-                *slot = Slot::Done(results.get(i).cloned().unwrap_or_default());
+        for (slot, _, f) in &self.entries {
+            if let Ok(mut slot_guard) = f.slot.lock() {
+                *slot_guard = Slot::Done(results.get(*slot).cloned().unwrap_or_default());
             }
             f.cv.notify_all();
         }
@@ -560,7 +567,7 @@ impl Drop for Owned {
             Ok(m) => m,
             Err(e) => e.into_inner(),
         };
-        for (key, f) in &self.entries {
+        for (_, key, f) in &self.entries {
             // 已经 publish 过的保持 Done；没拿到的标成放弃，让等待方自己翻
             if let Ok(mut slot) = f.slot.lock() {
                 if matches!(*slot, Slot::Running) {
@@ -639,7 +646,8 @@ pub fn translate_with_db(
         let key = flight_key(cfg, &texts[i]);
         match claim(key.clone()) {
             Claim::Owner(f) => {
-                owned.entries.push((key, f));
+                // 槽位是这条文本在 `mine` 里的位置；发布结果必须按它取
+                owned.entries.push((mine.len(), key, f));
                 mine.push(i);
             }
             Claim::Waiter(f) => {
@@ -692,6 +700,24 @@ pub fn translate_with_db(
         texts: hits.into_iter().map(|t| t.unwrap_or_default()).collect(),
         batches,
     })
+}
+
+/// 同 [`translate_with_db`]，但允许调用方显式绕过缓存。
+///
+/// 目前只有一个使用者：设置页的「测试连接」。它要回答的是「服务现在通不通」，
+/// 不是「这句话以前翻过什么」——命中缓存会让服务已经停了也显示连接正常。
+/// 绕过缓存的路径**不写缓存**：测试句不该成为用户正文译文的一部分。
+pub fn translate_with_db_mode(
+    db: &Mutex<rusqlite::Connection>,
+    cfg: &TranslateConfig,
+    texts: &[String],
+    use_cache: bool,
+) -> Result<TranslateOutcome> {
+    if use_cache {
+        translate_with_db(db, cfg, texts)
+    } else {
+        translate(cfg, texts)
+    }
 }
 
 /// 尽力写缓存，返回写进去的条数。
@@ -840,13 +866,16 @@ fn build_prompt(texts: &[String], target: &str, kind: Kind, mode: Mode) -> Strin
         Mode::Literal => {
             "风格：直译。以词句对应为准，宁可生硬也不改写；\
              人名、地名、专有名词保留原文或在括号里夹注。"
+                .to_string()
         }
-        Mode::Fluent => {
-            "风格：通顺。以中文的表达习惯为准，可以调整语序与断句；同一人物的称谓前后一致。"
-        }
+        Mode::Fluent => format!(
+            "风格：通顺。以{target}的表达习惯为准，可以调整语序与断句；\
+             同一人物的称谓前后一致。"
+        ),
         Mode::Literary => {
             "风格：文学。保留原文的节奏、语气与修辞，不同人物的口吻要能分辨；\
              不要为了顺口丢掉细节。"
+                .to_string()
         }
     };
 
@@ -892,6 +921,28 @@ fn classify_status(status: u16) -> (FailureClass, &'static str) {
 
 /// 发一次请求并**分类失败**。任务引擎靠这里的分类决定退避还是直接 `failed`，
 /// 阅读器那条链路则把分类折成一句人话（`translate` → `AppError`）。
+/// 进程级复用的 HTTP Client。
+///
+/// 原来每个 chunk 新建一个 `blocking::Client`：本地 HTTP 只是多一次建连，
+/// 云端 HTTPS 则是每批一次 TLS 握手。Client 内部自带连接池，复用之后
+/// 同一服务的连续批次可以走同一条连接。
+fn http_client() -> std::result::Result<&'static reqwest::blocking::Client, TranslateFailure> {
+    static CLIENT: OnceLock<std::result::Result<reqwest::blocking::Client, String>> =
+        OnceLock::new();
+    match CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(90))
+            .build()
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(client) => Ok(client),
+        Err(e) => Err(TranslateFailure::new(
+            FailureClass::Fatal,
+            format!("HTTP 初始化失败：{e}"),
+        )),
+    }
+}
+
 fn post_classified(
     cfg: &TranslateConfig,
     prompt: &str,
@@ -903,10 +954,7 @@ fn post_classified(
         "stream": false,
     });
 
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(90))
-        .build()
-        .map_err(|e| TranslateFailure::new(FailureClass::Fatal, format!("HTTP 初始化失败：{e}")))?;
+    let client = http_client()?;
 
     // 不开 reqwest 的 `json` 特性（会多拉一套编解码），自己序列化 + 自声明 Content-Type
     let mut req = client
@@ -1006,6 +1054,10 @@ fn post_classified(
 /// 从模型输出里抠出数组。先按 JSON 解析，失败再退回「按行切」。
 ///
 /// 两道兜底不是为了宽容，是因为 7B 模型经常在 JSON 外面裹一层 ```json。
+///
+/// **JSON 解析成功就一定按解析结果返回**，哪怕条数不足：少一条时调用方会补空，
+/// 而继续走按行切会把 `["你好"]` 切成 `["[\"你好\"]"]` 这种语法碎片——
+/// 那比缺一条更难查，用户会在正文里直接看到 JSON。
 fn parse_lines(raw: &str, want: usize) -> Vec<String> {
     let trimmed = raw.trim();
     let stripped = trimmed
@@ -1019,13 +1071,13 @@ fn parse_lines(raw: &str, want: usize) -> Vec<String> {
             .into_iter()
             .map(|v| match v {
                 Value::String(s) => s,
-                other => other.to_string(),
+                // 模型偶尔把一项包成对象：宁可留空让前端退回原文，
+                // 也不要把 `{"text":"…"}` 原样塞进正文
+                _ => String::new(),
             })
             .collect::<Vec<_>>();
-        if out.len() >= want {
-            out.truncate(want);
-            return out;
-        }
+        out.truncate(want);
+        return out;
     }
 
     // 退化路径：一行一条，去掉「1. 」这类序号
@@ -1076,6 +1128,18 @@ mod tests {
     fn truncates_extra_items() {
         let got = parse_lines(r#"["a","b","c"]"#, 2);
         assert_eq!(got, vec!["a", "b"]);
+    }
+
+    /// 少一条时由调用方补空，不能把合法 JSON 再按行切一遍——
+    /// 那会把 `["你好"]` 变成 `["[\"你好\"]"]` 这种语法碎片。
+    #[test]
+    fn short_json_array_is_not_reparsed_as_lines() {
+        assert_eq!(parse_lines(r#"["你好"]"#, 2), vec!["你好"]);
+    }
+
+    #[test]
+    fn non_string_items_become_empty() {
+        assert_eq!(parse_lines(r#"[{"text":"你好"}]"#, 1), vec![""]);
     }
 
     #[test]
@@ -1372,6 +1436,20 @@ mod tests {
     }
 
     #[test]
+    fn short_model_array_is_padded_not_json_fragments() {
+        let (url, _) = fake_service(
+            r#"{"choices":[{"message":{"content":"[\"你好\"]"}}]}"#,
+            Duration::ZERO,
+        );
+        let out = translate(&cfg(&url), &["a".into(), "b".into()]).unwrap();
+        assert_eq!(
+            out.texts,
+            vec!["你好", ""],
+            "模型少给一条时应留空，不能把 JSON 原文当译文"
+        );
+    }
+
+    #[test]
     fn cache_write_failure_does_not_lose_the_translation() {
         let (url, _) = fake_service(
             r#"{"choices":[{"message":{"content":"[\"你好\"]"}}]}"#,
@@ -1479,6 +1557,35 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1, "同一批里发了两次");
     }
 
+    /// 发布结果必须按 `mine` 的槽位，而不是 entries 的插入顺序：
+    /// 等待方超时/放弃后会被追加进 `mine`，两者可能错位。
+    #[test]
+    fn owned_publishes_by_mine_slot_not_entry_order() {
+        let first = Arc::new(Flight {
+            slot: Mutex::new(Slot::Running),
+            cv: std::sync::Condvar::new(),
+        });
+        let second = Arc::new(Flight {
+            slot: Mutex::new(Slot::Running),
+            cv: std::sync::Condvar::new(),
+        });
+        let mut owned = Owned::default();
+        // 故意让 entries 的顺序与槽位相反
+        owned.entries.push((1, "k1".into(), Arc::clone(&first)));
+        owned.entries.push((0, "k0".into(), Arc::clone(&second)));
+
+        owned.publish(&["第一".into(), "第二".into()]);
+
+        match &*first.slot.lock().unwrap() {
+            Slot::Done(t) => assert_eq!(t, "第二"),
+            _ => panic!("第一个 flight 没拿到结果"),
+        }
+        match &*second.slot.lock().unwrap() {
+            Slot::Done(t) => assert_eq!(t, "第一"),
+            _ => panic!("第二个 flight 没拿到结果"),
+        }
+    }
+
     /// 整批写缓存应当在一个事务里完成，且写得进去、读得回来。
     ///
     /// 原来逐条 INSERT 各自提交，20 条就是 20 次 fsync；机械盘上这一项能差出几十毫秒。
@@ -1523,6 +1630,35 @@ mod tests {
         // 同来源 → 命中缓存
         let got = translate_cached(&conn, &c, &["你好".into()]).unwrap();
         assert_eq!(got.texts, vec!["hello"]);
+    }
+
+    /// 「测试连接」必须能绕过缓存：缓存里有 `hello` 不代表服务现在活着。
+    #[test]
+    fn uncached_translation_never_reads_the_cache() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init(&conn).unwrap();
+        let c = cfg("http://127.0.0.1:1/v1/chat/completions");
+        conn.execute(
+            "INSERT INTO translation_cache
+               (src_hash, src_lang, tgt_lang, provider, prompt_version, target, created_at)
+             VALUES (?1, '', ?2, ?3, ?4, '缓存里的译文', 0)",
+            rusqlite::params![hash_text("你好"), c.target, provider(&c), PROMPT_VERSION],
+        )
+        .unwrap();
+        let db = Mutex::new(conn);
+
+        // 同身份、走缓存：命中
+        assert_eq!(
+            translate_with_db_mode(&db, &c, &["你好".into()], true)
+                .unwrap()
+                .texts,
+            vec!["缓存里的译文"]
+        );
+        // 绕过缓存：必须真的去连死端点并失败
+        assert!(
+            translate_with_db_mode(&db, &c, &["你好".into()], false).is_err(),
+            "绕过缓存的路径仍然命中了缓存"
+        );
     }
 
     /// **这轮修正的核心**：同 host:port、不同路径的两个服务不能共用缓存。
@@ -1639,7 +1775,7 @@ mod tests {
         )
         .unwrap();
 
-        // 当前 PROMPT_VERSION 是 1，版本 0 的旧条目不该被用上
+        // 版本 0 的旧条目不该被当前版本用上
         let dead = cfg("http://127.0.0.1:1/v1/chat/completions");
         assert!(translate_cached(&conn, &dead, &["你好".into()]).is_err());
     }
@@ -1677,6 +1813,11 @@ mod tests {
             assert!(p.contains("JSON 字符串数组"));
             assert!(p.contains("保持条数、顺序完全一致"));
         }
+
+        // 「通顺」跟随目标语言：英文目标不能仍要求「中文的表达习惯」
+        let english = build_prompt(&texts, "English", Kind::Prose, Mode::Fluent);
+        assert!(english.contains("English"));
+        assert!(!english.contains("中文的表达习惯"));
     }
 
     /// 风格不同 = 缓存不共享。否则先按「直译」翻一遍，再切「文学」会直接命中旧结果。

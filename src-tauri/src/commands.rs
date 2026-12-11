@@ -975,20 +975,35 @@ pub struct CacheReport {
     pub comic: u64,
     pub epub: u64,
     pub covers: u64,
+    /// 译文缓存条数。与上面三项不是同一种单位（条；那三个是字节），
+    /// 但用户需要知道它有多大、能不能清。
+    pub translation_rows: i64,
 }
 
 #[tauri::command]
 pub fn cache_report(state: State<'_, AppState>) -> Result<CacheReport> {
+    let translation_rows = {
+        let conn = lock_conn(&state)?;
+        conn.query_row("SELECT COUNT(*) FROM translation_cache", [], |r| r.get(0))?
+    };
     Ok(CacheReport {
         comic: cache::dir_size(&state.comic_cache),
         epub: cache::dir_size(&state.epub_cache),
         covers: cache::dir_size(&state.cover_dir),
+        translation_rows,
     })
 }
 
-/// kind: comic | epub | covers | all（all 不含封面，封面重建有成本）
+/// kind: comic | epub | covers | translation | all（all 不含封面与译文缓存）
+///
+/// 译文缓存单独一个 kind：它是「翻译加速层」，不是解压缓存；
+/// 混进 `all` 会让用户点“清理解压缓存”时连带丢掉几个月积累的译文。
 #[tauri::command]
 pub fn clear_cache(state: State<'_, AppState>, kind: String) -> Result<u64> {
+    if kind == "translation" {
+        let conn = lock_conn(&state)?;
+        return Ok(conn.execute("DELETE FROM translation_cache", [])? as u64);
+    }
     let mut freed = 0u64;
     match kind.as_str() {
         "comic" => freed += cache::clear_dir(&state.comic_cache)?,
@@ -2316,12 +2331,45 @@ pub fn translation_job_text(
     crate::jobs::job_text(&conn, &id, since_seq)
 }
 
+/// 某一章正文内嵌要显示的译文。
+///
+/// 按章取，而不是整本书只认一个任务：每章独立成任务，翻下一章时
+/// 不能让上一章的内嵌译文消失。`target / kind / mode` 由前端传当前设置，
+/// 用来避免切换目标语言后仍显示旧语言的译文。
+#[tauri::command]
+pub fn translation_chapter_text(
+    state: State<'_, AppState>,
+    book_id: String,
+    chapter_ref: String,
+    target: Option<String>,
+    kind: Option<String>,
+    mode: Option<String>,
+    since_seq: Option<i64>,
+) -> Result<Option<crate::jobs::ChapterTranslation>> {
+    let conn = lock_conn(&state)?;
+    crate::jobs::chapter_text(
+        &conn,
+        &book_id,
+        &chapter_ref,
+        target.as_deref(),
+        kind.as_deref(),
+        mode.as_deref(),
+        since_seq,
+    )
+}
+
 /// worker 健康状态。
 /// 「halted 只发一次事件」不够：事件不留历史，前端错过就永远以为在跑。
 /// 所以事件负责实时、这条命令负责补齐（挂载时查一次，之后每次开面板再查）。
 #[tauri::command]
 pub fn get_translation_worker_status(state: State<'_, AppState>) -> crate::jobs::WorkerStatus {
     state.jobs.status()
+}
+
+/// 同时翻译的任务数。默认 1；调低不会中断在跑的任务，只是不再抢新的。
+#[tauri::command]
+pub fn set_translation_concurrency(state: State<'_, AppState>, max: usize) {
+    state.jobs.set_max_concurrency(max);
 }
 
 // ---------------- 应用生命周期 ----------------
@@ -2874,26 +2922,46 @@ pub fn ocr_blocks(
 }
 
 /// 批量翻译（OpenAI 兼容端点）。CSP 不放行外网，所以必须走后端。
+///
+/// **必须挪出主线程**：单次请求最长 90 秒，同步命令会占住事件循环，
+/// 翻译漫画页时窗口拖不动、设置页点不开。与 OCR 走同一条 `spawn_blocking`。
+///
+/// `use_cache = false` 只给「测试连接」用：那是在问服务现在通不通，
+/// 不是「这句话以前翻过什么」。绕过缓存时不写缓存。
 #[tauri::command]
-pub fn translate_texts(
+pub async fn translate_texts(
     state: State<'_, AppState>,
     texts: Vec<String>,
-    mut config: crate::translate::TranslateConfig,
+    config: crate::translate::TranslateConfig,
+    use_cache: Option<bool>,
 ) -> Result<crate::translate::TranslateOutcome> {
-    /*
-     * Key 由后端自己补。前端只负责「保存 / 清除」，不再持有明文——
-     * 这样前端日志、开发者工具、将来任何一条「导出偏好」都漏不出凭据。
-     * 显式传来的 api_key 仍然优先，给「保存前先试一下」这种用法留口子。
-     */
-    if config.api_key.trim().is_empty() {
-        if let Some(key) = crate::secrets::get(&state.data_dir) {
-            config.api_key = key;
-        }
-    }
+    let db = std::sync::Arc::clone(&state.db);
+    let data_dir = state.data_dir.clone();
 
-    // 三段式在 translate.rs 里：查缓存（持锁）→ 网络（**不持锁**）→ 写缓存（持锁）。
-    // 放在那边是为了能被单测直接调用，不必为一条规则造 Tauri State 夹具。
-    crate::translate::translate_with_db(&state.db, &config, &texts)
+    tauri::async_runtime::spawn_blocking(move || {
+        /*
+         * Key 由后端自己补。前端只负责「保存 / 清除」，不再持有明文——
+         * 这样前端日志、开发者工具、将来任何一条「导出偏好」都漏不出凭据。
+         * 显式传来的 api_key 仍然优先，给「保存前先试一下」这种用法留口子。
+         */
+        let mut config = config;
+        if config.api_key.trim().is_empty() {
+            if let Some(key) = crate::secrets::get(&data_dir) {
+                config.api_key = key;
+            }
+        }
+
+        // 三段式在 translate.rs 里：查缓存（持锁）→ 网络（**不持锁**）→ 写缓存（持锁）。
+        // 放在那边是为了能被单测直接调用，不必为一条规则造 Tauri State 夹具。
+        crate::translate::translate_with_db_mode(
+            &db,
+            &config,
+            &texts,
+            use_cache.unwrap_or(true),
+        )
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("翻译线程异常：{e}")))?
 }
 
 /// 探测本机的翻译服务。只在用户点「自动检测」时调用——
@@ -3048,17 +3116,24 @@ fn export_with_db(
 
 /// 把这本书里与这条任务**同配置**的已译批次汇成一本双语 EPUB。
 /// 参数是 job_id 而不是 book_id：用户从某条任务卡片点导出，但期望拿到整本书。
+///
+/// 与 `translate_texts` 同理：ZIP 解包、XHTML 改写、重新打包是秒级 IO，
+/// 不能占住主线程。
 #[tauri::command]
-pub fn export_bilingual_epub(
+pub async fn export_bilingual_epub(
     state: State<'_, AppState>,
     job_id: String,
     dir: String,
 ) -> Result<BilingualExportReport> {
-    let target = std::path::Path::new(&dir);
+    let target = std::path::PathBuf::from(dir);
     if !target.is_dir() {
         return Err(AppError::Other("目标目录不存在".into()));
     }
-    export_with_db(&state.db, &job_id, target)
+    let db = std::sync::Arc::clone(&state.db);
+
+    tauri::async_runtime::spawn_blocking(move || export_with_db(&db, &job_id, &target))
+        .await
+        .map_err(|e| AppError::Other(format!("导出线程异常：{e}")))?
 }
 
 /// Key 的存放状态。前端只拿到「配没配」和「存在哪种后端」，永远拿不到 Key 本身。

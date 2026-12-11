@@ -887,6 +887,11 @@ export default function App() {
 
   const activeJobCount = useMemo(() => jobs.filter(isActiveJob).length, [jobs]);
 
+  // 并发上限存在 prefs 里；启动与修改时同步给后端 worker 池
+  useEffect(() => {
+    void jobApi.setConcurrency(prefs.translateConcurrency ?? 1).catch(() => {});
+  }, [prefs.translateConcurrency]);
+
   /**
    * 删书重试。
    *

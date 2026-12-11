@@ -464,6 +464,7 @@ export function installDevMock(): void {
       reason: null,
       message: null,
     }),
+    set_translation_concurrency: () => null,
     translation_job_text: (a) => {
       const since = typeof a?.sinceSeq === "number" ? a.sinceSeq : -1;
       const rows =
@@ -488,6 +489,32 @@ export function installDevMock(): void {
       return rows.filter((b) => b.seq > since);
     },
     act_on_translation_job: (a) => jobs.find((j) => j.id === a.id) ?? jobs[0],
+    /* 正文内嵌：按章返回当前应显示的任务；开发期只演示 EPUB / MD / DOCX 三本 */
+    translation_chapter_text: (a) => {
+      const since = typeof a.sinceSeq === "number" ? a.sinceSeq : -1;
+      const bookId = a.bookId as string;
+      const chapterRef = a.chapterRef as string;
+      let jobId: string | null = null;
+      let rows: unknown[] = [];
+      if (chapterRef === "html:0" && bookId === books[9].id) {
+        jobId = "job-md";
+        rows = [{ seq: 0, status: "completed", chapter_ref: "html:0", block_index: 0,
+          error_class: null, last_error: null, source: mdSource, translated: mdTranslated }];
+      } else if (chapterRef === "html:0" && bookId === books[3].id) {
+        jobId = "job-docx";
+        rows = [{ seq: 0, status: "completed", chapter_ref: "html:0", block_index: 0,
+          error_class: null, last_error: null, source: docxSource, translated: docxTranslated }];
+      } else if (chapterRef === "href:ch1.xhtml" && bookId === books[0].id) {
+        jobId = "job-1";
+        rows = [{ seq: 0, status: "completed", chapter_ref: "href:ch1.xhtml", block_index: 0,
+          error_class: null, last_error: null, source: jobText, translated: jobTranslated }];
+      }
+      if (!jobId) return null;
+      return {
+        job_id: jobId,
+        batches: (rows as Array<{ seq: number }>).filter((b) => b.seq > since),
+      };
+    },
     delete_translation_job: () => ({ deleted: true, cancelling: false }),
     create_translation_job: () => ({ job: jobs[0], created: false, cancelling: false }),
     /* 双语导出：只用于开发期核对入口与结果提示，不真的写文件 */
@@ -503,7 +530,12 @@ export function installDevMock(): void {
     open_text_book: () => textBook(),
     read_text_range: (a) => textRange(a.start as number, a.end as number),
     privacy_status: () => ({ enabled: false, unlocked: true, lock_after_minutes: 0, private_books: 0 }),
-    cache_report: () => ({ comic: 128 * 1024 * 1024, epub: 64 * 1024 * 1024, covers: 9 * 1024 * 1024 }),
+    cache_report: () => ({
+      comic: 128 * 1024 * 1024,
+      epub: 64 * 1024 * 1024,
+      covers: 9 * 1024 * 1024,
+      translation_rows: 842,
+    }),
     backup_config: () => ({
       webdav: { url: "", username: "", password: "", has_password: false, dir: "cenro", keep: 5 },
       include_covers: true,

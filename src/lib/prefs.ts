@@ -146,6 +146,11 @@ export interface Prefs {
    */
   translateMode: TranslateMode;
   /**
+   * 同时翻译的任务数（1–4）。默认 1：本机 7B 模型并发两路只会互相抢显存。
+   * 单个任务内部仍按批串行，并发只发生在任务之间。
+   */
+  translateConcurrency: number;
+  /**
    * 正文译文的显示方式：off 只看原文 / parallel 段内对照 / replace 只看译文。
    *
    * 这是阅读时的临时视角，默认关——翻译是用户主动发起的动作，
@@ -208,6 +213,7 @@ export const DEFAULT_PREFS: Prefs = {
   translateModel: "local",
   translateTarget: "简体中文",
   translateMode: "fluent",
+  translateConcurrency: 1,
   translationView: "off",
 };
 

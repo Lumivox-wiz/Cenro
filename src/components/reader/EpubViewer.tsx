@@ -517,7 +517,13 @@ export default function EpubViewer({
   }, [markNotice]);
 
   const currentHref = chapters[chapterIndex]?.href ?? "";
-  const inlineIndex = useInlineTranslation(book.id, prefs.translationView !== "off");
+  const inlineIndex = useInlineTranslation(
+    book.id,
+    currentHref ? `href:${currentHref}` : null,
+    prefs.translationView !== "off",
+    prefs.translateTarget || "简体中文",
+    prefs.translateMode ?? "fluent",
+  );
 
   /** 本章要画的区间：EPUB 的章身份是 href，不是序号 */
   const chapterMarks = useMemo<MarkSpec[]>(() => {

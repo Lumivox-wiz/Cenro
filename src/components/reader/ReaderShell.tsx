@@ -190,7 +190,13 @@ export default function ReaderShell({
     return out;
   }, [annotations, chapterIndex]);
 
-  const inlineIndex = useInlineTranslation(book.id, prefs.translationView !== "off");
+  const inlineIndex = useInlineTranslation(
+    book.id,
+    `txt:${chapterIndex + 1}`,
+    prefs.translationView !== "off",
+    prefs.translateTarget || "简体中文",
+    prefs.translateMode ?? "fluent",
+  );
 
   /*
    * 正文里的译文。ReaderText 会在 text / marks / mode 变化时整段重写 DOM，

@@ -178,7 +178,13 @@ export default function HtmlViewer({
 
   const chapters = meta?.chapters ?? [];
   // 提前取：分页测量（依赖数组）与正文注入都要用，声明必须在使用之前
-  const inlineIndex = useInlineTranslation(book.id, prefs.translationView !== "off");
+  const inlineIndex = useInlineTranslation(
+    book.id,
+    `html:${chapterIndex}`,
+    prefs.translationView !== "off",
+    prefs.translateTarget || "简体中文",
+    prefs.translateMode ?? "fluent",
+  );
 
   // 打开
   useEffect(() => {
