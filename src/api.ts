@@ -168,7 +168,13 @@ export const cacheApi = {
 export interface WebdavConfig {
   url: string;
   username: string;
+  /**
+   * 只用于「本次输入」。读配置时后端永远返回空串——真实密码存在系统凭据层，
+   * 前端拿不到也不需要拿到。
+   */
   password: string;
+  /** 凭据层里是否已有密码。界面据此提示「留空则不修改」 */
+  has_password: boolean;
   /** 远端子目录，相对 url */
   dir: string;
   /** 保留最近几份，0 = 不清理 */
@@ -180,6 +186,8 @@ export interface BackupConfig {
   include_covers: boolean;
   last_local_at: number | null;
   last_webdav_at: number | null;
+  /** 旧版明文密码迁移失败：原配置仍在磁盘上，界面提示并停止写入 */
+  legacy_migration_failed: boolean;
 }
 
 export interface BackupReport {
@@ -355,6 +363,8 @@ export const privacyApi = {
 export const backupApi = {
   config: () => invoke<BackupConfig>("backup_config"),
   saveConfig: (config: BackupConfig) => invoke<void>("save_backup_config", { config }),
+  /** 清掉凭据层里的 WebDAV 密码（改成匿名访问时用） */
+  clearPassword: () => invoke<void>("clear_webdav_password"),
   /** 备份范围：拿隐私书数量决定要不要先问一句 */
   scope: () => invoke<BackupScope>("backup_scope"),
   /** target 为空时落在应用数据目录下的 backups/（移动端没有另存为对话框） */

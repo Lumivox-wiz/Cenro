@@ -467,12 +467,26 @@ pub fn list_local(dir: &Path) -> Vec<LocalBackup> {
 
 // ---------------- 配置 ----------------
 
+/// 凭据层里 WebDAV 密码的槽位名。
+pub const WEBDAV_SECRET: &str = "webdav";
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct WebdavConfig {
     pub url: String,
     pub username: String,
+    /*
+     * 密码不进 backup.json：序列化时跳过，实际值存在凭据层（`secrets`）。
+     *
+     * 反序列化仍然接受这个字段，是为了读得懂旧版本写下的明文配置——
+     * `load_config` 会把它迁进凭据层，然后立刻用不含密码的内容覆盖原文件。
+     * 前端只在「本次输入」时带上它，读配置时拿到的永远是空串。
+     */
+    #[serde(skip_serializing)]
     pub password: String,
+    /// 凭据层里是否已有密码。只给界面判断「要不要提示重填」，不参与存储。
+    #[serde(skip_deserializing)]
+    pub has_password: bool,
     /// 远端子目录，相对 `url`。留空 = 直接放在 url 指向的目录里
     pub dir: String,
     /// 保留最近几份，0 表示不清理
@@ -485,6 +499,7 @@ impl Default for WebdavConfig {
             url: String::new(),
             username: String::new(),
             password: String::new(),
+            has_password: false,
             dir: "cenro".into(),
             keep: 5,
         }
@@ -505,6 +520,9 @@ pub struct BackupConfig {
     pub include_covers: bool,
     pub last_local_at: Option<i64>,
     pub last_webdav_at: Option<i64>,
+    /// 旧版明文密码迁移是否失败。失败时原配置保留，界面提示并停止写入，
+    /// 下次启动会继续重试。旧版本写下的 backup.json 没有这个字段，默认 false。
+    pub legacy_migration_failed: bool,
 }
 
 impl Default for BackupConfig {
@@ -514,6 +532,7 @@ impl Default for BackupConfig {
             include_covers: true,
             last_local_at: None,
             last_webdav_at: None,
+            legacy_migration_failed: false,
         }
     }
 }
@@ -523,18 +542,68 @@ fn config_path(data_dir: &Path) -> PathBuf {
 }
 
 pub fn load_config(data_dir: &Path) -> BackupConfig {
-    std::fs::read_to_string(config_path(data_dir))
+    let mut config: BackupConfig = std::fs::read_to_string(config_path(data_dir))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+
+    config.legacy_migration_failed = false;
+
+    /*
+     * 旧版本把 WebDAV 密码明文写在 backup.json 里。读到就迁进凭据层，
+     * 并把原文件重写一遍——只在内存里抹掉没有意义，明文还在盘上。
+     *
+     * 先存凭据、再写配置；任何一步失败都不动原文件，留待下次启动重试。
+     * 失败时也不把旧明文交给前端，只把标记交给界面提示。
+     */
+    let legacy = config.webdav.password.trim().to_string();
+    if !legacy.is_empty() {
+        let migrated = crate::secrets::set_named(data_dir, WEBDAV_SECRET, &legacy)
+            .and_then(|()| save_config(data_dir, &config));
+        if let Err(e) = migrated {
+            crate::logging::error(
+                "backup",
+                format!("WebDAV 密码迁移失败，保留明文配置待下次启动重试：{e}"),
+            );
+            config.legacy_migration_failed = true;
+        }
+    }
+
+    if config.legacy_migration_failed {
+        config.webdav.password = String::new();
+        config.webdav.has_password = false;
+    } else {
+        config.webdav.password =
+            crate::secrets::get_named(data_dir, WEBDAV_SECRET).unwrap_or_default();
+        config.webdav.has_password = !config.webdav.password.is_empty();
+    }
+    config
 }
 
-/// 配置里有 WebDAV 密码，明文落盘但只写在本机应用数据目录，
-/// Unix 上顺手把权限收到 600。
+/// 写配置。WebDAV 密码只进凭据层，`backup.json` 里不再出现明文。
+///
+/// 空密码表示「本次不改」而不是「清空」：设置页每次输入都会触发保存，
+/// 用户没动密码框时传上来的就是空串，照字面清掉会让下次备份连不上。
+/// 真要清空走 `clear_webdav_password`。
+///
+/// 迁移未完成时拒绝写入：此时原文件里还留着明文，写一次不含密码的配置
+/// 就会把它抹掉，等于「迁移失败、密码丢了」。
 pub fn save_config(data_dir: &Path, config: &BackupConfig) -> Result<()> {
+    if config.legacy_migration_failed {
+        return Err(AppError::Other(
+            "WebDAV 密码迁移未完成，配置暂不保存".into(),
+        ));
+    }
+    if !config.webdav.password.trim().is_empty() {
+        crate::secrets::set_named(data_dir, WEBDAV_SECRET, &config.webdav.password)?;
+    }
+
     std::fs::create_dir_all(data_dir)?;
     let path = config_path(data_dir);
-    std::fs::write(&path, serde_json::to_vec_pretty(config)?)?;
+    // 先写临时文件再改名：写到一半失败时，原配置还在
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(config)?)?;
+    std::fs::rename(&tmp, &path)?;
 
     #[cfg(unix)]
     {
@@ -939,6 +1008,123 @@ mod tests {
         dir
     }
 
+    /// backup.json 里不能再出现 WebDAV 密码。
+    #[test]
+    fn config_never_persists_password() {
+        let dir = temp_dir("cfg-secret");
+        let mut cfg = BackupConfig::default();
+        cfg.webdav.url = "https://dav.example.com".into();
+        cfg.webdav.username = "me".into();
+        cfg.webdav.password = "p@ssw0rd".into();
+        save_config(&dir, &cfg).unwrap();
+
+        let raw = std::fs::read_to_string(dir.join("backup.json")).unwrap();
+        assert!(
+            !raw.contains("p@ssw0rd"),
+            "明文密码不该落进 backup.json：{raw}"
+        );
+        assert!(raw.contains("dav.example.com"), "地址仍然要存，否则每次重填");
+        assert_eq!(
+            crate::secrets::get_named(&dir, WEBDAV_SECRET).as_deref(),
+            Some("p@ssw0rd")
+        );
+
+        let loaded = load_config(&dir);
+        assert!(loaded.webdav.has_password);
+        assert_eq!(
+            loaded.webdav.password, "p@ssw0rd",
+            "内存里仍要能拿到，供发请求用"
+        );
+    }
+
+    /// 旧版本写在 backup.json 里的明文密码，读一次就该迁走并抹掉。
+    #[test]
+    fn legacy_plaintext_password_is_migrated() {
+        let dir = temp_dir("cfg-legacy");
+        let legacy = serde_json::json!({
+            "webdav": {
+                "url": "http://dav.example.com",
+                "username": "me",
+                "password": "old-plain-pass",
+                "dir": "cenro",
+                "keep": 5
+            },
+            "include_covers": true,
+            "last_local_at": null,
+            "last_webdav_at": null
+        });
+        std::fs::write(
+            dir.join("backup.json"),
+            serde_json::to_vec_pretty(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = load_config(&dir);
+        assert!(loaded.webdav.has_password);
+        assert!(!loaded.legacy_migration_failed);
+        assert_eq!(loaded.webdav.password, "old-plain-pass");
+
+        let raw = std::fs::read_to_string(dir.join("backup.json")).unwrap();
+        assert!(
+            !raw.contains("old-plain-pass"),
+            "迁移后原文件不能再留明文：{raw}"
+        );
+        assert_eq!(
+            crate::secrets::get_named(&dir, WEBDAV_SECRET).as_deref(),
+            Some("old-plain-pass")
+        );
+    }
+
+    /// 设置页每次输入都会保存一次；空密码必须理解为「本次不改」。
+    #[test]
+    fn empty_password_keeps_saved_secret() {
+        let dir = temp_dir("cfg-keep");
+        let mut cfg = BackupConfig::default();
+        cfg.webdav.password = "keep-me".into();
+        save_config(&dir, &cfg).unwrap();
+
+        let mut later = BackupConfig::default();
+        later.webdav.url = "https://dav.example.com".into();
+        later.webdav.password = String::new();
+        save_config(&dir, &later).unwrap();
+
+        assert_eq!(
+            crate::secrets::get_named(&dir, WEBDAV_SECRET).as_deref(),
+            Some("keep-me"),
+            "留空保存不能把已有密码清掉"
+        );
+    }
+
+    /// 迁移失败时拒绝写配置：原文件里的明文必须留着，等下次启动重试。
+    #[test]
+    fn failed_migration_blocks_config_write() {
+        let dir = temp_dir("cfg-migration-blocked");
+        let legacy = serde_json::json!({
+            "webdav": {
+                "url": "http://dav.example.com",
+                "username": "me",
+                "password": "still-plain",
+                "dir": "cenro",
+                "keep": 5
+            }
+        });
+        std::fs::write(
+            dir.join("backup.json"),
+            serde_json::to_vec_pretty(&legacy).unwrap(),
+        )
+        .unwrap();
+        let before = std::fs::read_to_string(dir.join("backup.json")).unwrap();
+
+        let mut cfg = BackupConfig::default();
+        cfg.webdav.url = "https://other.example.com".into();
+        cfg.legacy_migration_failed = true;
+        assert!(save_config(&dir, &cfg).is_err());
+
+        let after = std::fs::read_to_string(dir.join("backup.json")).unwrap();
+        assert_eq!(before, after, "迁移未完成时不能覆盖原配置");
+        assert!(after.contains("still-plain"));
+    }
+
     fn seeded_db(dir: &Path) -> Connection {
         let conn = Connection::open(dir.join("cenro.db")).unwrap();
         conn.pragma_update(None, "journal_mode", "WAL").unwrap();
@@ -1325,6 +1511,7 @@ mod tests {
             url,
             username: "test".into(),
             password: "test".into(),
+            has_password: true,
             dir: "cenro".into(),
             keep: 1,
         };

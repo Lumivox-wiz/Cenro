@@ -44,6 +44,7 @@ const EMPTY_WEBDAV: WebdavConfig = {
   url: "",
   username: "",
   password: "",
+  has_password: false,
   dir: "cenro",
   keep: 5,
 };
@@ -110,21 +111,61 @@ export default function BackupSettings({ onToast, onRestored, onModal }: Props) 
     };
   }, [refreshLocal]);
 
-  /** 落盘配置。地址 / 账号 / 密码都存本机，下次打开不用重填。 */
+  /**
+   * 落盘配置。密码由后端写进系统凭据层，`backup.json` 里不会出现明文；
+   * 保存成功后立刻把输入框和内存里的明文清掉，界面上不再挂着密码。
+   *
+   * 旧明文迁移未完成时一律不写：原文件里还留着密码，写一次就会把它抹掉。
+   * 界面会显示提示，重启应用后再重试迁移。
+   */
   const persist = useCallback((patch: Partial<BackupConfig> = {}) => {
     const base = configRef.current;
-    if (!base) return;
+    if (!base || base.legacy_migration_failed) return;
+    const typed = draftRef.current.password;
     const next: BackupConfig = {
       ...base,
-      webdav: draftRef.current,
+      webdav: {
+        ...draftRef.current,
+        has_password: draftRef.current.has_password || typed.trim().length > 0,
+      },
       include_covers: coversRef.current,
       ...patch,
     };
     configRef.current = next;
     setConfig(next);
-    void backupApi.saveConfig(next).catch(() => {
-      /* 配置写失败只影响下次是否要重填 */
-    });
+    void backupApi
+      .saveConfig(next)
+      .then(() => {
+        const cleared: BackupConfig = {
+          ...next,
+          webdav: { ...next.webdav, password: "" },
+        };
+        configRef.current = cleared;
+        setConfig(cleared);
+        if (typed) setDraft((d) => (d.password ? { ...d, password: "" } : d));
+      })
+      .catch(() => {
+        /* 配置写失败只影响下次是否要重填 */
+      });
+  }, []);
+
+  /** 清掉凭据层里的密码。改成匿名 WebDAV 或不再备份时用。 */
+  const clearPassword = useCallback(async () => {
+    try {
+      await backupApi.clearPassword();
+    } catch {
+      /* 非 Tauri 环境没有这个命令 */
+      return;
+    }
+    const base = configRef.current;
+    if (!base) return;
+    const next: BackupConfig = {
+      ...base,
+      webdav: { ...base.webdav, password: "", has_password: false },
+    };
+    configRef.current = next;
+    setConfig(next);
+    setDraft((d) => ({ ...d, password: "", has_password: false }));
   }, []);
 
   // 输入即存（去抖）：用户改完地址直接关抽屉也不会丢
@@ -417,6 +458,8 @@ export default function BackupSettings({ onToast, onRestored, onModal }: Props) 
   const lastLocal = useMemo(() => formatRecent(config?.last_local_at ?? null), [config]);
   const lastRemote = useMemo(() => formatRecent(config?.last_webdav_at ?? null), [config]);
   const disabled = busy !== null;
+  /** 旧明文迁移失败：原文件仍保留，停止写配置与云端操作，等重启重试 */
+  const migrationFailed = config?.legacy_migration_failed ?? false;
 
   return (
     <>
@@ -524,6 +567,13 @@ export default function BackupSettings({ onToast, onRestored, onModal }: Props) 
       <section className="drawer-section">
         <div className="section-title">WebDAV</div>
 
+        {migrationFailed && (
+          <div className="backup-warn" role="alert">
+            旧版明文密码还没有迁进系统凭据存储。原配置仍保留在磁盘上，本次不会写入新配置；
+            请重启应用重试。若持续失败，请检查应用数据目录的写入权限。
+          </div>
+        )}
+
         <div className="backup-form">
           <label className="field-label" htmlFor="dav-url">
             服务器地址
@@ -537,6 +587,12 @@ export default function BackupSettings({ onToast, onRestored, onModal }: Props) 
             value={draft.url}
             onChange={(e) => setDraft((d) => ({ ...d, url: e.target.value }))}
           />
+          {draft.url.trim().toLowerCase().startsWith("http://") && (
+            <div className="backup-warn" role="note">
+              这是明文 HTTP 连接：用户名和密码只经过 Base64 编码，网络上可被直接读出。
+              除非是在自家局域网，否则请改成 https:// 地址。
+            </div>
+          )}
 
           <div className="backup-pair">
             <div>
@@ -562,6 +618,7 @@ export default function BackupSettings({ onToast, onRestored, onModal }: Props) 
                   className="input"
                   type={showPassword ? "text" : "password"}
                   autoComplete="current-password"
+                  placeholder={draft.has_password ? "已保存，留空则不修改" : "未设置"}
                   value={draft.password}
                   onChange={(e) => setDraft((d) => ({ ...d, password: e.target.value }))}
                 />
@@ -572,6 +629,15 @@ export default function BackupSettings({ onToast, onRestored, onModal }: Props) 
                 >
                   {showPassword ? "隐藏" : "显示"}
                 </button>
+                {draft.has_password && (
+                  <button
+                    className="btn btn-ghost"
+                    onClick={() => void clearPassword()}
+                    aria-label="清除已保存的密码"
+                  >
+                    清除
+                  </button>
+                )}
               </div>
             </div>
           </div>
@@ -616,14 +682,26 @@ export default function BackupSettings({ onToast, onRestored, onModal }: Props) 
         </div>
 
         <div className="option-group">
-          <button className="btn btn-secondary" onClick={() => void testConnection()} disabled={!urlReady || disabled}>
+          <button
+            className="btn btn-secondary"
+            onClick={() => void testConnection()}
+            disabled={!urlReady || disabled || migrationFailed}
+          >
             {busy === "test" ? "正在连接…" : "测试连接"}
           </button>
-          <button className="btn btn-primary" onClick={() => void startUpload()} disabled={!urlReady || disabled}>
+          <button
+            className="btn btn-primary"
+            onClick={() => void startUpload()}
+            disabled={!urlReady || disabled || migrationFailed}
+          >
             <CloudUpload size={16} strokeWidth={2} />
             {busy === "upload" ? "正在上传…" : "备份到云端"}
           </button>
-          <button className="btn btn-ghost" onClick={() => void loadRemote()} disabled={!urlReady || disabled}>
+          <button
+            className="btn btn-ghost"
+            onClick={() => void loadRemote()}
+            disabled={!urlReady || disabled || migrationFailed}
+          >
             {busy === "list" ? "读取中…" : "查看云端备份"}
           </button>
         </div>

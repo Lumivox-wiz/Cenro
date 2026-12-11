@@ -2779,6 +2779,18 @@ body,
   font-size: var(--fs-12);
 }
 
+/* HTTP 明文地址与迁移失败的提醒：不拦人，但要说清楚代价 */
+.backup-warn {
+  margin-top: var(--sp-1);
+  padding: var(--sp-2) var(--sp-3);
+  border-left: 2px solid var(--c-warning);
+  border-radius: var(--r-xs);
+  background: color-mix(in srgb, var(--c-warning) 12%, transparent);
+  color: var(--c-text-primary);
+  font-size: var(--fs-12);
+  line-height: 1.55;
+}
+
 .backup-check {
   display: flex;
   align-items: center;

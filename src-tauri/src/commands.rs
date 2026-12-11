@@ -810,6 +810,12 @@ pub fn backup_config(state: State<'_, AppState>) -> Result<BackupConfig> {
 
 #[tauri::command]
 pub fn save_backup_config(state: State<'_, AppState>, config: BackupConfig) -> Result<()> {
+    // 旧明文还没迁走时拒绝写入，否则会用一份不含密码的配置覆盖掉原文件
+    if backup::load_config(&state.data_dir).legacy_migration_failed {
+        return Err(AppError::Other(
+            "WebDAV 密码迁移未完成，配置暂不保存".into(),
+        ));
+    }
     backup::save_config(&state.data_dir, &config)
 }
 
@@ -933,11 +939,32 @@ pub async fn backup_restore(app: AppHandle, path: String) -> Result<RestoreRepor
     .map_err(|e| AppError::Other(format!("恢复任务失败: {e}")))?
 }
 
+/// WebDAV 密码不在前端手里：读配置时是空串，命令要发请求时从这里补。
+///
+/// 前端只在「用户刚输入了新密码」时带上非空值，其余一律空串。
+fn resolve_webdav(state: &AppState, mut config: WebdavConfig) -> WebdavConfig {
+    if config.password.trim().is_empty() {
+        config.password =
+            crate::secrets::get_named(&state.data_dir, backup::WEBDAV_SECRET).unwrap_or_default();
+    }
+    config.has_password = !config.password.is_empty();
+    config
+}
+
+/// 清掉已保存的 WebDAV 密码（换匿名访问或彻底不备份时用）。
 #[tauri::command]
-pub async fn webdav_test(config: WebdavConfig) -> Result<String> {
-    tauri::async_runtime::spawn_blocking(move || backup::webdav_test(&config))
-        .await
-        .map_err(|e| AppError::Other(format!("测试连接失败: {e}")))?
+pub fn clear_webdav_password(state: State<'_, AppState>) -> Result<()> {
+    crate::secrets::clear_named(&state.data_dir, backup::WEBDAV_SECRET)
+}
+
+#[tauri::command]
+pub async fn webdav_test(app: AppHandle, config: WebdavConfig) -> Result<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        backup::webdav_test(&resolve_webdav(&state, config))
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("测试连接失败: {e}")))?
 }
 
 #[tauri::command]
@@ -949,6 +976,7 @@ pub async fn webdav_upload(
 ) -> Result<ExportReport> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
+        let config = resolve_webdav(&state, config);
         let conn = state
             .db
             .lock()
@@ -977,17 +1005,23 @@ pub async fn webdav_upload(
 }
 
 #[tauri::command]
-pub async fn webdav_list(config: WebdavConfig) -> Result<Vec<RemoteBackup>> {
-    tauri::async_runtime::spawn_blocking(move || backup::webdav_list(&config))
-        .await
-        .map_err(|e| AppError::Other(format!("读取远端列表失败: {e}")))?
+pub async fn webdav_list(app: AppHandle, config: WebdavConfig) -> Result<Vec<RemoteBackup>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        backup::webdav_list(&resolve_webdav(&state, config))
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("读取远端列表失败: {e}")))?
 }
 
 #[tauri::command]
-pub async fn webdav_delete(config: WebdavConfig, name: String) -> Result<()> {
-    tauri::async_runtime::spawn_blocking(move || backup::webdav_delete(&config, &name))
-        .await
-        .map_err(|e| AppError::Other(format!("删除失败: {e}")))?
+pub async fn webdav_delete(app: AppHandle, config: WebdavConfig, name: String) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        backup::webdav_delete(&resolve_webdav(&state, config), &name)
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("删除失败: {e}")))?
 }
 
 #[tauri::command]
@@ -998,6 +1032,7 @@ pub async fn webdav_restore(
 ) -> Result<RestoreReport> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
+        let config = resolve_webdav(&state, config);
         let mut conn = state
             .db
             .lock()
