@@ -2,13 +2,98 @@ name: build
 
 on:
   push:
+    # 直接推 main / release 分支也要跑测试：只在 tag 上跑的话，普通提交的 CI 状态是空的，
+    # 评审者看到的「通过」只是本地自检，不是 GitHub Actions 的结果
+    branches:
+      - main
+      - release/1.0.2
     tags:
       - "v*"
   pull_request:
   workflow_dispatch:
 
 jobs:
+  # 先把「能不能编译、单测过不过」跑掉，再谈打包。
+  # 以前只有 tauri-action：PR 进来时只要编译通过就绿，README 宣称的上百项
+  # Rust 单测在 CI 里一次都没跑过。
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Version consistency
+        run: node scripts/check-version.mjs
+
+      - name: Type check
+        run: npx tsc --noEmit
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Rust unit tests
+        working-directory: src-tauri
+        run: cargo test --lib
+
+      - name: Rust check (all targets)
+        working-directory: src-tauri
+        run: cargo check --all-targets
+
+  # 浏览器冒烟：devMock 起完整前端，用无头 Edge 跑一遍主要阅读器与交互。
+  # 独立成一个 job，避免和 Rust 编译抢时间；打包必须等它通过。
+  smoke:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Prepare pdf.js assets
+        run: npm run prebuild
+
+      - name: Start dev server
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "npm.cmd" -ArgumentList "run","dev" -PassThru `
+            -RedirectStandardOutput dev.out -RedirectStandardError dev.err
+          $p.Id | Out-File dev.pid
+          $ready = $false
+          for ($i = 0; $i -lt 60; $i++) {
+            try {
+              $r = Invoke-WebRequest -Uri "http://localhost:1420/" -UseBasicParsing -TimeoutSec 2
+              if ($r.StatusCode -eq 200) { $ready = $true; break }
+            } catch {}
+            Start-Sleep -Seconds 2
+          }
+          if (-not $ready) {
+            Get-Content dev.out, dev.err -ErrorAction SilentlyContinue
+            exit 1
+          }
+
+      - name: Smoke test
+        run: node scripts/smoke.mjs
+
   build:
+    needs: [test, smoke]
     strategy:
       fail-fast: false
       matrix:

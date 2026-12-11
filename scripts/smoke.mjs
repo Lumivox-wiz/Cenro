@@ -12,11 +12,22 @@
  * 退出码：全部通过 0，有任何一项失败 1。
  */
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const EDGE = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
+const BROWSER_CANDIDATES = [
+  process.env.CENRO_SMOKE_BROWSER,
+  "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+  "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+  "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+  "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+].filter(Boolean);
+const EDGE = BROWSER_CANDIDATES.find((p) => existsSync(p));
+if (!EDGE) {
+  console.error("找不到 Edge / Chrome；可用 CENRO_SMOKE_BROWSER 指定路径");
+  process.exit(2);
+}
 const URL_BASE = process.argv[2] ?? "http://localhost:1420/";
 const PORT = 9334;
 const profile = mkdtempSync(join(tmpdir(), "cenro-smoke-"));
@@ -97,6 +108,20 @@ const SCRIPT = String.raw`(async () => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const out = [];
   const check = (name, ok, detail) => out.push({ name, ok: !!ok, detail: detail ?? "" });
+  const prefs = () => JSON.parse(localStorage.getItem("reader.prefs.v1") || "{}");
+  const setRange = (el, value) => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+    setter.call(el, value);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  const clickButton = (text) =>
+    [...document.querySelectorAll("button")].find((b) => (b.textContent || "").trim() === text)?.click();
+  const clickItem = async (label) => {
+    [...document.querySelectorAll(".settings-item")]
+      .find((i) => i.querySelector(".settings-item-label")?.textContent === label)
+      ?.click();
+    await sleep(450);
+  };
 
   const shelf = () => document.querySelectorAll(".book-card").length;
   const back = async () => {
@@ -293,7 +318,188 @@ const SCRIPT = String.raw`(async () => {
     await sleep(300);
   }
   check("设置八页", rendered === labels.length, rendered + "/" + labels.length);
+
+  // ---- WebDAV 表单：明文地址要警告，密码框不能回显已存密码 ----
+  [...document.querySelectorAll(".settings-item")]
+    .find((i) => (i.textContent || "").includes("备份"))
+    ?.click();
+  await sleep(700);
+  const davUrl = document.querySelector("#dav-url");
+  const davPass = document.querySelector("#dav-pass");
+  check("备份页 WebDAV 表单", !!davUrl && !!davPass);
+  check("WebDAV 密码不回显", !davPass || davPass.value === "");
+  if (davUrl) {
+    const setInput = (el, v) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+      setter.call(el, v);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    setInput(davUrl, "http://dav.example.com/dav");
+    await sleep(400);
+    const warn = document.querySelector(".backup-warn");
+    check(
+      "WebDAV 明文地址警告",
+      !!warn && (warn.textContent || "").includes("https://"),
+      (warn?.textContent ?? "").slice(0, 20),
+    );
+    setInput(davUrl, "https://dav.example.com/dav");
+    await sleep(400);
+    check("WebDAV HTTPS 不再警告", !document.querySelector(".backup-warn"));
+  }
+  document.querySelector(".drawer-crumb")?.click();
+  await sleep(300);
   document.querySelector('button[aria-label="关闭设置"]')?.click();
+  await sleep(300);
+
+  // ---- 阅读器首帧控制栏（P0-02） ----
+  await open("雪国列车");
+  const topbar = document.querySelector(".reader-topbar");
+  const stage = document.querySelector(".reader-stage");
+  check(
+    "TXT 首帧显示顶栏",
+    !!topbar && topbar.getAttribute("data-hidden") !== "true" &&
+      (document.querySelector(".reader-book-title")?.textContent || "").includes("雪国列车"),
+  );
+  await sleep(3400);
+  check("首帧静置不自动隐藏", topbar?.getAttribute("data-hidden") !== "true");
+  const padOf = () => {
+    if (!stage) return "";
+    const s = getComputedStyle(stage);
+    return s.paddingTop + "/" + s.paddingBottom;
+  };
+  const padBefore = padOf();
+  document.querySelector(".reader-shell")?.dispatchEvent(
+    new WheelEvent("wheel", { bubbles: true, deltaY: 20 }),
+  );
+  await sleep(3400);
+  check("首次操作后 3 秒收起", topbar?.getAttribute("data-hidden") === "true");
+  check("收起不改变正文让位", padBefore === padOf(), padBefore + " → " + padOf());
+  stage?.dispatchEvent(
+    new MouseEvent("click", { bubbles: true, clientX: innerWidth / 2, clientY: innerHeight / 2 }),
+  );
+  await sleep(300);
+  check("再次操作重新显示", topbar?.getAttribute("data-hidden") !== "true");
+  await sleep(3400);
+  check("再次操作后重新计时", topbar?.getAttribute("data-hidden") === "true");
+  await back();
+
+  // ---- 设置恢复默认（P0-03） ----
+  document.querySelector('button[aria-label="打开设置"]')?.click();
+  await sleep(500);
+  await clickItem("阅读");
+  const sizeBlock = [...document.querySelectorAll(".setting-block")].find(
+    (b) => b.querySelector(".field-label")?.textContent === "正文字号",
+  );
+  const sizeRange = sizeBlock?.querySelector("input.slider");
+  if (sizeRange) setRange(sizeRange, "24");
+  await sleep(400);
+  check("阅读设置可修改", prefs().readerFontSize === 24, String(prefs().readerFontSize));
+  clickButton("恢复本页默认");
+  await sleep(400);
+  document.querySelector(".dialog .btn-primary")?.click();
+  await sleep(500);
+  const pAfter = prefs();
+  check(
+    "恢复本页默认恢复全部阅读项",
+    pAfter.readerFontSize === 18 &&
+      pAfter.readerFont === "serif" &&
+      pAfter.readerParaGap === 0.9 &&
+      pAfter.readerMargin === 0 &&
+      pAfter.spreadMode === "auto" &&
+      pAfter.pdfMode === "auto" &&
+      pAfter.spreadCover === "center" &&
+      pAfter.comicDirHint === true,
+    JSON.stringify({
+      size: pAfter.readerFontSize,
+      font: pAfter.readerFont,
+      gap: pAfter.readerParaGap,
+      margin: pAfter.readerMargin,
+    }),
+  );
+
+  document.querySelector(".drawer-crumb")?.click();
+  await sleep(300);
+  await clickItem("主题");
+  clickButton("液态玻璃");
+  await sleep(300);
+  check("主题材质可修改", prefs().material === "liquid", String(prefs().material));
+  clickButton("恢复本页默认");
+  await sleep(400);
+  document.querySelector(".dialog .btn-primary")?.click();
+  await sleep(500);
+  check("主题页恢复 material", prefs().material === "flat", String(prefs().material));
+  document.querySelector('button[aria-label="关闭设置"]')?.click();
+
+  return out;
+})()`;
+
+/* 窄屏（P0-01）：用 CDP 把视口改成 393×420，菜单必须可滚、可切排序与视图 */
+const NARROW_SCRIPT = String.raw`(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const out = [];
+  const check = (name, ok, detail) => out.push({ name, ok: !!ok, detail: detail ?? "" });
+  const prefs = () => JSON.parse(localStorage.getItem("reader.prefs.v1") || "{}");
+  await sleep(400);
+
+  const filter = document.querySelector(".topbar-filter");
+  const sortBtn = document.querySelector(".topbar-sort");
+  const seg = document.querySelector(".segmented");
+  check("窄屏保留分类入口", !!filter && getComputedStyle(filter).display !== "none");
+  check("窄屏顶栏排序隐藏", !!sortBtn && getComputedStyle(sortBtn).display === "none");
+  check("窄屏顶栏视图隐藏", !!seg && getComputedStyle(seg).display === "none");
+
+  filter?.click();
+  await sleep(350);
+  const menu = document.querySelector(".book-menu");
+  const groups = [...document.querySelectorAll(".menu-group-label")].map((e) => e.textContent.trim());
+  check("窄屏菜单含排序与视图", groups.includes("排序") && groups.includes("视图"), groups.join("/"));
+  check(
+    "窄屏菜单含三种排序",
+    document.querySelectorAll('[role="group"][aria-label="排序"] [role="menuitemradio"]').length === 3,
+  );
+  const r = menu?.getBoundingClientRect();
+  check(
+    "窄屏菜单不超出窗口",
+    !!r && r.left >= 0 && r.top >= 0 && r.right <= innerWidth + 0.5 && r.bottom <= innerHeight + 0.5,
+    r ? [r.left, r.top, r.right, r.bottom].map(Math.round).join(",") : "没有菜单",
+  );
+
+  const viewList = [...menu.querySelectorAll('[role="group"][aria-label="视图"] [role="menuitemradio"]')].find(
+    (b) => (b.textContent || "").includes("列表视图"),
+  );
+  viewList?.click();
+  await sleep(500);
+  check("窄屏切列表视图", !!document.querySelector(".shelf-list") && prefs().view === "list", prefs().view);
+
+  document.querySelector(".topbar-filter")?.click();
+  await sleep(300);
+  const m2 = document.querySelector(".book-menu");
+  [...m2.querySelectorAll('[role="group"][aria-label="排序"] [role="menuitemradio"]')]
+    .find((b) => (b.textContent || "").includes("标题"))
+    ?.click();
+  await sleep(500);
+  check("窄屏切标题排序", prefs().sort === "title", prefs().sort);
+
+  document.querySelector(".topbar-filter")?.click();
+  await sleep(300);
+  const m3 = document.querySelector(".book-menu");
+  if (m3) m3.scrollTop = 40;
+  await sleep(250);
+  check("菜单内部滚动不关闭", !!document.querySelector(".book-menu"));
+  document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+  await sleep(300);
+  check("点击外部关闭菜单", !document.querySelector(".book-menu"));
+
+  const before = document.querySelectorAll(".shelf-row").length;
+  document.querySelector(".topbar-filter")?.click();
+  await sleep(300);
+  const m4 = document.querySelector(".book-menu");
+  [...m4.querySelectorAll('[role="group"][aria-label="分类"] [role="menuitemradio"]')]
+    .find((b) => (b.textContent || "").includes("电子书"))
+    ?.click();
+  await sleep(500);
+  const after = document.querySelectorAll(".shelf-row").length;
+  check("窄屏分类筛选与列表配合", after > 0 && after < before, before + " → " + after);
 
   return out;
 })()`;
@@ -301,6 +507,14 @@ const SCRIPT = String.raw`(async () => {
 let rows;
 try {
   rows = await evaluate(SCRIPT);
+  await send("Emulation.setDeviceMetricsOverride", {
+    width: 393,
+    height: 420,
+    deviceScaleFactor: 2,
+    mobile: true,
+  });
+  await sleep(500);
+  rows = rows.concat(await evaluate(NARROW_SCRIPT));
 } finally {
   ws.close();
   edge.kill();

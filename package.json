@@ -1,6 +1,6 @@
 {
   "name": "cenro",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "description": "本地优先的多格式阅读器：小说、漫画、PDF 收进同一个书架",
   "author": "Lumivox",
@@ -11,7 +11,7 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "prebuild": "node scripts/copy-pdfjs-assets.mjs",
+    "prebuild": "node scripts/check-version.mjs && node scripts/copy-pdfjs-assets.mjs",
     "smoke": "node scripts/smoke.mjs"
   },
   "dependencies": {
