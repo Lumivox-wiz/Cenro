@@ -627,8 +627,8 @@ export default function HtmlViewer({
   }, [meta, chapters, chapterIndex, chapterRatio, onProgress]);
 
   /*
-   * 入场钉住：工具栏显隐会改正文让位，收起时整页重排。
-   * 这个重排若发生在用户刚开始读的第 3 秒，等于把他正在看的那一行抽走。
+   * 入场钉住：静置时不设倒计时，用户第一次动作之后才启用 3 秒自动隐藏。
+   * 正文让位恒定，收起工具栏不会重排正文。
    */
   const chromePinned = useRef(true);
 

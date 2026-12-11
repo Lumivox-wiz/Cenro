@@ -1213,34 +1213,13 @@
 /* ---------------- 工具栏显隐与正文让位 ---------------- */
 
 /*
- * 顶栏与底栏是浮层（position: absolute），不占流。正文区一直留着
- * 48 + 40 的上下让位，工具栏收起后那 88px 就白空着，等于把版心白切掉一截。
+ * 正文的上下让位保持恒定，不随工具栏显隐变化。
  *
- * 所以让位跟着工具栏走：收起时只留安全区加一点呼吸位，呼出时再退回原位。
- * 上下各留一点而不是贴边，是因为状态栏与手势条仍然存在，不能让首行顶到屏幕边。
+ * 工具栏是浮层，收起后那段让位会白空着——但它换来的是「收起时不重排」：
+ * 一旦让位跟着动，分页会重算、滚动位置会跟着跳，而自动隐藏正好发生在用户
+ * 读到一半时，等于把他正在看的那一行抽走。取舍是宁可少显示两行，
+ * 也不在阅读过程中改变版心。显隐只影响工具栏自身的 transform / opacity。
  */
-.reader-stage {
-  transition:
-    padding-top 160ms var(--ease-out),
-    padding-bottom 160ms var(--ease-out);
-}
-
-.reader-shell[data-chrome="off"] > .reader-stage {
-  padding-top: calc(var(--sp-4) + var(--safe-top));
-  padding-bottom: calc(var(--sp-3) + var(--safe-bottom));
-}
-
-/* 工具栏呼出时正文回到原来的让位，等于「被裁掉」，与收起态的切换点一致 */
-.reader-shell[data-chrome="on"] > .reader-stage {
-  padding-top: calc(var(--sp-12) + var(--safe-top));
-  padding-bottom: calc(var(--sp-10) + var(--safe-bottom));
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .reader-stage {
-    transition: none;
-  }
-}
 
 /* ---------------- Word 转 HTML（v0.9.0） ---------------- */
 
