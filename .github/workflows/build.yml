@@ -73,7 +73,7 @@ jobs:
       - name: Start dev server
         shell: pwsh
         run: |
-          $p = Start-Process -FilePath "npm.cmd" -ArgumentList "run","dev" -PassThru `
+          $p = Start-Process -FilePath "cmd.exe" -ArgumentList "/c","npm run dev" -PassThru `
             -RedirectStandardOutput dev.out -RedirectStandardError dev.err
           $p.Id | Out-File dev.pid
           $ready = $false

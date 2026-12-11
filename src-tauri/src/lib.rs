@@ -289,6 +289,10 @@ pub fn run() {
             let backup_dir = data_dir.join("backups");
             std::fs::create_dir_all(&backup_dir)?;
 
+            // 启动即迁移旧版 WebDAV 明文密码；失败会保留原配置、写日志，
+            // 并在备份设置页提示，下次启动继续重试
+            let _ = backup::load_config(&data_dir);
+
             app.manage(AppState {
                 db: Mutex::new(conn),
                 cover_dir,

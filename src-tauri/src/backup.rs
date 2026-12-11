@@ -1095,6 +1095,46 @@ mod tests {
         );
     }
 
+    /// 迁移失败后，下一次读取必须能接着迁：原明文还在，重试成功后抹掉。
+    #[cfg(windows)]
+    #[test]
+    fn failed_migration_retries_on_next_load() {
+        let dir = temp_dir("cfg-retry");
+        let legacy = serde_json::json!({
+            "webdav": {
+                "url": "https://dav.example.com",
+                "username": "me",
+                "password": "retry-pass",
+                "dir": "cenro",
+                "keep": 5
+            }
+        });
+        let path = dir.join("backup.json");
+        std::fs::write(&path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+
+        // 只读文件会让「临时文件改名覆盖」失败，模拟迁移中途失败
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).unwrap();
+
+        let first = load_config(&dir);
+        assert!(first.legacy_migration_failed);
+        assert!(first.webdav.password.is_empty(), "失败时不能把明文交给前端");
+        assert!(
+            std::fs::read_to_string(&path).unwrap().contains("retry-pass"),
+            "失败时原配置必须保留"
+        );
+
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(false);
+        std::fs::set_permissions(&path, perms).unwrap();
+
+        let second = load_config(&dir);
+        assert!(!second.legacy_migration_failed);
+        assert_eq!(second.webdav.password, "retry-pass");
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("retry-pass"));
+    }
+
     /// 迁移失败时拒绝写配置：原文件里的明文必须留着，等下次启动重试。
     #[test]
     fn failed_migration_blocks_config_write() {
