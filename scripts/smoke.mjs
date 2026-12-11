@@ -430,11 +430,21 @@ const SCRIPT = String.raw`(async () => {
   clickButton("液态玻璃");
   await sleep(300);
   check("主题材质可修改", prefs().material === "liquid", String(prefs().material));
+  const safeBlock = [...document.querySelectorAll(".setting-block")].find(
+    (b) => b.querySelector(".field-label")?.textContent === "顶部安全区",
+  );
+  const safeRange = safeBlock?.querySelector("input.slider");
+  if (safeRange) setRange(safeRange, "12");
+  await sleep(300);
   clickButton("恢复本页默认");
   await sleep(400);
   document.querySelector(".dialog .btn-primary")?.click();
   await sleep(500);
-  check("主题页恢复 material", prefs().material === "flat", String(prefs().material));
+  check(
+    "主题页恢复 material 与安全区",
+    prefs().material === "flat" && prefs().safeTopExtra === 0,
+    JSON.stringify({ material: prefs().material, safeTop: prefs().safeTopExtra }),
+  );
 
   document.querySelector(".drawer-crumb")?.click();
   await sleep(300);

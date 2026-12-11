@@ -1231,6 +1231,31 @@ mod tests {
         assert_eq!(book.cover_state, CoverState::Ready);
     }
 
+    /// 备份包不能把配置或凭据打包走：换机器恢复后应由用户重新填写 WebDAV 密码。
+    #[test]
+    fn archive_excludes_config_and_credentials() {
+        let dir = temp_dir("no-config");
+        let covers = dir.join("covers");
+        std::fs::create_dir_all(&covers).unwrap();
+        let conn = seeded_db(&dir);
+
+        // 数据目录里确实有配置与凭据，但它们不属于备份内容
+        std::fs::write(dir.join("backup.json"), br#"{"webdav":{"url":"x"}}"#).unwrap();
+        std::fs::write(dir.join("secret-webdav.bin"), b"ciphertext").unwrap();
+
+        let archive = dir.join("backup.zip");
+        export(&conn, &covers, &archive, true, false, "0.0.0-test").unwrap();
+
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&archive).unwrap()).unwrap();
+        let names: Vec<String> = (0..zip.len())
+            .map(|i| zip.by_index(i).unwrap().name().unwrap().to_string())
+            .collect();
+        assert!(
+            !names.iter().any(|n| n.contains("backup.json") || n.contains("secret-")),
+            "备份包不该包含配置或凭据：{names:?}"
+        );
+    }
+
     /// 备份不含隐私书时，它的标注也不能跟着走。
     #[test]
     fn export_without_private_drops_their_annotations() {

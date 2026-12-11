@@ -23,11 +23,12 @@ const READER_SWATCH: Record<ReaderTheme, { paper: string; ink: string }> = {
   oled: { paper: "#000000", ink: "#e8e8e8" },
 };
 
-/** 主题页的全部可回退项。材质与主题正交，但它确实在这一页里，所以必须一起回退。 */
+/** 主题页的全部可回退项：主题、阅读主题、材质，以及这一页的顶部安全区补偿。 */
 export const THEME_RESET: Partial<Prefs> = {
   theme: DEFAULT_PREFS.theme,
   readerTheme: DEFAULT_PREFS.readerTheme,
   material: DEFAULT_PREFS.material,
+  safeTopExtra: DEFAULT_PREFS.safeTopExtra,
 };
 
 /** 主题子页：应用主题与阅读主题解耦，可混搭（UI §3.2） */
