@@ -2894,7 +2894,7 @@ body,
   font-size: var(--fs-12);
 }
 
-/* HTTP 明文地址的提醒：不拦人，但要说清楚代价 */
+/* HTTP 明文地址与迁移失败的提醒：不拦人，但要说清楚代价 */
 .backup-warn {
   margin-top: var(--sp-1);
   padding: var(--sp-2) var(--sp-3);

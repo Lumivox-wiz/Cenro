@@ -1034,6 +1034,12 @@ pub fn backup_config(state: State<'_, AppState>) -> Result<BackupConfig> {
 
 #[tauri::command]
 pub fn save_backup_config(state: State<'_, AppState>, config: BackupConfig) -> Result<()> {
+    // 旧明文还没迁走时拒绝写入，否则会用一份不含密码的配置覆盖掉原文件
+    if backup::load_config(&state.data_dir).legacy_migration_failed {
+        return Err(AppError::Other(
+            "WebDAV 密码迁移未完成，配置暂不保存".into(),
+        ));
+    }
     backup::save_config(&state.data_dir, &config)
 }
 
@@ -1228,6 +1234,7 @@ fn resolve_webdav(state: &AppState, mut config: WebdavConfig) -> WebdavConfig {
         config.password =
             crate::secrets::get_named(&state.data_dir, backup::WEBDAV_SECRET).unwrap_or_default();
     }
+    config.has_password = !config.password.is_empty();
     config
 }
 

@@ -26,6 +26,8 @@ dist-ssr
 # Rust / Tauri
 src-tauri/target
 src-tauri/gen/schemas
+# Tauri Android 构建期生成的版本属性
+src-tauri/gen/android/tauri.properties
 
 # 本地测试书库（由 scripts/gen_testdata.py 生成）
 .testdata

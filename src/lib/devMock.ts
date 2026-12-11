@@ -541,7 +541,10 @@ export function installDevMock(): void {
       include_covers: true,
       last_local_at: null,
       last_webdav_at: null,
+      legacy_migration_failed: false,
     }),
+    save_backup_config: () => null,
+    clear_webdav_password: () => null,
     backup_list_local: () => [],
     // EPUB：给两章能看的假正文，方便核对划线在 innerHTML 上的表现
     open_epub: () => ({

@@ -29,12 +29,12 @@ mod jobs_worker;
 mod ocr;
 mod rtf;
 mod search;
+mod secrets;
 mod startup;
 mod scanner;
 mod text;
 mod translate;
 mod util;
-mod secrets;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -334,6 +334,10 @@ pub fn run() {
 
             let backup_dir = data_dir.join("backups");
             std::fs::create_dir_all(&backup_dir)?;
+
+            // 启动即迁移旧版 WebDAV 明文密码；失败会保留原配置、写日志，
+            // 并在备份设置页提示，下次启动继续重试
+            let _ = backup::load_config(&data_dir);
 
             // 连接与运行时都要交给 worker 一份，所以先用 Arc 包一层
             let db = std::sync::Arc::new(Mutex::new(conn));

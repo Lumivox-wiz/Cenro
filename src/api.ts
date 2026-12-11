@@ -193,6 +193,8 @@ export interface BackupConfig {
   include_covers: boolean;
   last_local_at: number | null;
   last_webdav_at: number | null;
+  /** 旧版明文密码迁移失败：原配置仍在磁盘上，界面提示并停止写入 */
+  legacy_migration_failed: boolean;
 }
 
 export interface BackupReport {
