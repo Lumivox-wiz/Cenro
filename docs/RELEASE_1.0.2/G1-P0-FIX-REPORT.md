@@ -74,7 +74,8 @@
 
 - `ReadingSettings` 导出 `READING_RESET`（正文 8 项 + 漫画 3 项 + PDF 1 项），
   组级与页面级共用同一份。
-- `ThemeSettings` 导出 `THEME_RESET`（theme / readerTheme / material）。
+- `ThemeSettings` 导出 `THEME_RESET`（theme / readerTheme / material / safeTopExtra）。
+  `b548d71` 只补了 material，本轮核对持久化键时补上同页的顶部安全区补偿。
 - `BackgroundSettings` 导出 `BACKGROUND_RESET`（background + monet）。
 - `SettingsDrawer` 只做索引，不再手抄键表。
 - 不触碰阅读进度、书架、标注、书签等非设置数据。
@@ -85,6 +86,7 @@
 - [x] 页面级恢复默认后：字号 18、字体 serif、段间距 0.9、页边距 0、阅读布局 auto、
       PDF 模式 auto、双页封面 center、漫画方向提示 true。
 - [x] 主题页材质可改为 liquid；恢复默认后 `material = flat`。
+- [x] 主题页顶部安全区改为 12 后，恢复默认回到 0。
 - [x] 书籍、进度与标注不在重置范围内（仅写 prefs 键）。
 
 ---
@@ -97,6 +99,7 @@
   名字白名单防路径穿越；Windows DPAPI，其他平台应用私有目录 + 0600。
   **未移植任何翻译入口或翻译设置**。
 - `WebdavConfig.password` 序列化跳过；读取仍接受旧字段用于迁移。
+- 应用启动时调用 `load_config`，立即触发旧明文迁移，不等用户打开备份设置。
 - `load_config`：
   1. 先写凭据，再原子重写 `backup.json`；
   2. 任一步失败：保留原文件与明文，设置 `legacy_migration_failed`，写错误日志；
@@ -141,7 +144,7 @@
 
 - [x] 本地 `tsc --noEmit` 通过。
 - [x] 本地 `npm run build` 通过。
-- [x] 本地 `cargo test --lib`：136 passed / 0 failed / 9 ignored。
+- [x] 本地 `cargo test --lib`：138 passed / 0 failed / 9 ignored。
 - [x] 本地 `cargo check --all-targets` 通过（仅保留仓库原有警告）。
 - [x] 本地 smoke：47 项全部通过。
 - [ ] GitHub Actions 远端运行：未推送，无法在此环境验证；
@@ -166,8 +169,8 @@
 - [x] `node scripts/check-version.mjs` 输出四处均为 1.0.2。
 - [x] 浏览器关于页显示 `v1.0.2`（smoke）。
 - [x] 前端构建通过。
-- [ ] Windows 安装包元数据：构建完成后核对（见 G3）。
-- [ ] Android APK 版本信息：需 Android 构建与真机核对（见 G3）。
+- [x] Windows 安装包/exe 元数据为 1.0.2（构建后核对）。
+- [x] Android APK `versionCode 1000002` / `versionName 1.0.2`（aapt2 核对）。
 - [x] README 显示 1.0.2。
 - [ ] GitHub Release 标签/官网：需发布阶段人工操作，本轮不执行。
 
