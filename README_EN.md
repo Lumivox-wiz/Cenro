@@ -4,13 +4,15 @@
 
 ![Cenro: every format, one shelf](docs/assets/cenro-banner@2x.png)
 
-Reads local files only by default: no account, no book recommendations; your reading history is a single SQLite file on this machine. The app goes online only when you configure WebDAV backup yourself.
+Reads local files only by default: no account, no book recommendations; your reading history is a single SQLite file on this machine. Core reading is fully offline; the app goes online only when you configure WebDAV backup yourself.
+
+[Product page](https://lingmeng.net.cn/apps/cenro/) · [Download for Windows / Android](https://github.com/Lumivox-wiz/Cenro/releases/latest) · [Gitee mirror](https://gitee.com/Lumivox/cenro/releases) · [Changelog](CHANGELOG.md) · [Report an issue](https://github.com/Lumivox-wiz/Cenro/issues)
 
 **v1.0.2** (2026-12-12) · Installable builds for Windows and Android · [GPL-3.0-or-later](LICENSE) · Tauri 2 + React 19
 
 ![Shelf](docs/screenshots/shelf.png)
 
-<p align="center"><sub>Shelf: grid view. Sample data comes from the local fake backend used for development, not a real library.</sub></p>
+<p align="center"><sub>Shelf: grid view (sample library).</sub></p>
 
 ---
 
@@ -25,7 +27,7 @@ Most readers on the market are tied to book sources, accounts and sync. I wanted
 | One format-agnostic shelf | Novels / comics / documents share a single shelf; each book belongs to exactly one category |
 | Traces that last | Bookmarks, highlights, notes and tags are stored locally, exportable and importable |
 
-## Interface
+## Interface preview
 
 ![Reading and annotations](docs/screenshots/reader-annotations.png)
 
@@ -58,10 +60,11 @@ Six reading views share one toolbar, progress model and shortcut semantics:
 
 | View | Covers |
 |---|---|
-| Text | TXT · MOBI · AZW3 · FB2 · Markdown · DOCX · RTF · MHTML |
+| Text | TXT · MOBI · PRC · AZW3 · AZW · FB2 · Markdown · DOCX · RTF · MHTML · XLSX |
 | Rich text | HTML · XHTML |
 | Ebook | EPUB |
-| Layout | PDF (pdf.js) · OFD |
+| PDF | PDF (pdf.js) |
+| Layout documents | OFD (per-page SVG) |
 | Comics | CBZ · CBR · CBT · CB7 · ZIP · image folders |
 
 - Paginated (CSS multi-column with measured column width) and continuous scroll modes; progress is stored in the same coordinate system, so reopening returns to the same place
@@ -99,7 +102,7 @@ Six reading views share one toolbar, progress model and shortcut semantics:
 - Restore only overwrites the database and covers, **never book files**; after moving to another machine, cover paths are re-pointed automatically by `<book_id>.jpg`
 - Annotations have a separate channel: export JSON → import it for the same book on another machine
 
-## Appearance
+## Appearance and accessibility
 
 - Dark / light themes follow the system; the reading area can independently use one of four paper themes: light / dark / eye-care / pure black
 - Optional "liquid glass" material, orthogonal to the theme; shelf background images support fit / opacity / blur / paper-tint scrim, and a dominant color is extracted to derive accent colors (contrast computed separately for light and dark)

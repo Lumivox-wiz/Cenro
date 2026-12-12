@@ -4,14 +4,16 @@
 
 ![岑序 Cenro：所有格式，一座书架](docs/assets/cenro-banner@2x.png)
 
-默认只读本地文件：不要账号、不推书，阅读记录是本机的一个 SQLite 文件；
-只有你主动配置 WebDAV 备份时才会联网。
+默认只读本地文件：不要账号、不推书，阅读记录是本机的一个 SQLite 文件。
+核心阅读完全离线；只有你主动配置 WebDAV 备份时才会联网。
+
+[官网产品页](https://lingmeng.net.cn/apps/cenro/) · [下载 Windows / Android](https://github.com/Lumivox-wiz/Cenro/releases/latest) · [Gitee 镜像](https://gitee.com/Lumivox/cenro/releases) · [更新日志](CHANGELOG.md) · [反馈问题](https://github.com/Lumivox-wiz/Cenro/issues)
 
 **v1.0.2**（2026-12-12）· Windows 与 Android 都有可安装构建 · [GPL-3.0-or-later](LICENSE) · Tauri 2 + React 19
 
 ![书架](docs/screenshots/shelf.png)
 
-<p align="center"><sub>书架：网格视图。示例数据由本地开发用的假后端提供，不是真实书目。</sub></p>
+<p align="center"><sub>书架：网格视图（示例书库）。</sub></p>
 
 ---
 
@@ -26,7 +28,7 @@
 | 格式统一 | 小说 / 漫画 / 文档三类共用一个书架，一本书只归一个分类 |
 | 痕迹留得下 | 书签、划线、笔记、标签都存本机，能导出，也能导回来 |
 
-## 界面
+## 界面预览
 
 ![阅读与标注](docs/screenshots/reader-annotations.png)
 
@@ -60,10 +62,11 @@ MOBI 与 ZIP 按内容判定：图片记录 ≥ 3 条走漫画阅读器，否则
 
 | 视图 | 覆盖 |
 |---|---|
-| 文本 | TXT · MOBI · AZW3 · FB2 · Markdown · DOCX · RTF · MHTML |
+| 文本 | TXT · MOBI · PRC · AZW3 · AZW · FB2 · Markdown · DOCX · RTF · MHTML · XLSX |
 | 富文本 | HTML · XHTML |
 | 电子书 | EPUB |
-| 版式 | PDF（pdf.js）· OFD |
+| PDF | PDF（pdf.js） |
+| 版式文档 | OFD（逐页 SVG） |
 | 漫画 | CBZ · CBR · CBT · CB7 · ZIP · 图片文件夹 |
 
 - 分页（CSS 多栏 + 实测列宽）与连续滚动两种模式，进度以同一套坐标落库，退出重进回到原处
@@ -102,7 +105,7 @@ MOBI 与 ZIP 按内容判定：图片记录 ≥ 3 条走漫画阅读器，否则
 - 恢复只覆盖数据库与封面，**不动书籍文件**；换机后封面路径按 `<book_id>.jpg` 自动重指
 - 标注另有一条独立通道：导出 JSON → 在另一台机器导入同一本书
 
-## 界面
+## 外观与无障碍
 
 - 暗色 / 亮色双主题跟随系统；阅读区可独立选浅色 / 深色 / 护眼 / 纯黑四套纸面
 - 可选「液态玻璃」材质，与主题正交；书架背景图支持填充 / 不透明度 / 模糊 / 纸色遮罩，
