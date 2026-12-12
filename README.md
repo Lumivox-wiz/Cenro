@@ -1,3 +1,5 @@
+[简体中文](README.md) | [English](README_EN.md)
+
 # 岑序 · Cenro
 
 ![岑序 Cenro：所有格式，一座书架](docs/assets/cenro-banner@2x.png)
@@ -5,7 +7,7 @@
 默认只读本地文件：不要账号、不推书，阅读记录是本机的一个 SQLite 文件；
 只有你主动配置 WebDAV 备份时才会联网。
 
-**v1.0.2**（2026-12-11）· Windows 与 Android 都有可安装构建 · [GPL-3.0-or-later](LICENSE) · Tauri 2 + React 19
+**v1.0.2**（2026-12-12）· Windows 与 Android 都有可安装构建 · [GPL-3.0-or-later](LICENSE) · Tauri 2 + React 19
 
 ![书架](docs/screenshots/shelf.png)
 
@@ -172,12 +174,13 @@ Windows：`%APPDATA%\com.lumivox.cenro\`；Android：应用私有目录（卸载
 | `comic_cache/` · `epub_cache/` | 按需解压的页与章节资源，启动时按 LRU 裁剪到 1.5 GB 内 |
 | `inbox/` · `books/` · `incoming/` | 导入与「用其他应用打开」进来的副本 |
 | `backups/` · `backup.json` | 本地备份包；WebDAV 配置（不含密码） |
-| `secret-webdav.bin` | WebDAV 密码：Windows 走 DPAPI，绑定当前用户；其他平台为应用私有目录 + 0600 |
+| `secret-webdav.bin` | WebDAV 密码：Windows 用 DPAPI 加密并绑定当前用户；Android 及其他平台存于应用私有目录并限权 0600，不做额外加密 |
 | `privacy.json` · `manual/` · `logs/` | PIN 配置、随包说明副本、运行日志（2 MB 轮转） |
 
-> WebDAV 密码不再写进 `backup.json`。设置页只能保存、清除与查询「是否已配置」，
-> 读不到原密码；旧版明文配置会在启动时自动迁移，失败则保留原文件并在设置页提示，
-> 下次启动继续重试。
+> WebDAV 密码不会写进 `backup.json`。Windows 使用系统 DPAPI 加密，密文绑定当前用户；
+> Android 及其他平台把密码放在应用私有目录、文件权限 0600，不做额外加密（也不使用
+> 系统凭据库）。设置页只能保存、清除与查询「是否已配置」，读不到原密码；旧版明文配置
+> 会在启动时自动迁移，失败则保留原文件并在设置页提示，下次启动继续重试。
 
 ## 兼容性
 
