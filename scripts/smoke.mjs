@@ -336,8 +336,10 @@ const SCRIPT = String.raw`(async () => {
   await back();
 
   // ---- PDF 标注：选中文本层的一段字，划一条线 ----
-  await open("建筑十书");
-  const pdfSpan = await waitFor(() => document.querySelector(".pdf-text-layer span"), 8000);
+  const pdfOpened = await open("建筑十书");
+  const pdfSpan = pdfOpened
+    ? await waitFor(() => document.querySelector(".pdf-text-layer span"), 8000)
+    : null;
   if (pdfSpan && pdfSpan.firstChild) {
     const range = document.createRange();
     range.setStart(pdfSpan.firstChild, 0);
@@ -350,7 +352,15 @@ const SCRIPT = String.raw`(async () => {
     [...document.querySelectorAll(".sel-bar .sel-btn")].find((b) => b.textContent.includes("高亮"))?.click();
     await sleep(900);
   }
-  check("PDF 文本层", !!pdfSpan, "可选中的文字层");
+  check(
+    "PDF 文本层",
+    !!pdfSpan,
+    pdfSpan
+      ? "可选中的文字层"
+      : pdfOpened
+        ? "阅读器已打开，但 8s 内没有文本层 span"
+        : "没打开：书架里找不到「建筑十书」或阅读器未挂载",
+  );
   check("PDF 划词落库", document.querySelectorAll(".pdf-hl").length > 0, "页内划线");
 
   // ---- PDF 点左右翻页 ----
@@ -358,10 +368,20 @@ const SCRIPT = String.raw`(async () => {
   window.getSelection()?.removeAllRanges();
   await sleep(150);
   const pdfStage = document.querySelector(".pdf-stage");
-  const pdfBox = pdfStage.getBoundingClientRect();
+  const pdfBox = pdfStage ? pdfStage.getBoundingClientRect() : null;
+  check(
+    "PDF 舞台",
+    !!pdfStage,
+    pdfStage
+      ? ""
+      : document.querySelector(".reader-shell")
+        ? "有阅读器壳但没有 .pdf-stage（视图未挂载）"
+        : "阅读器未打开",
+  );
   const pageText = () =>
     document.querySelector(".reader-page-indicator")?.textContent?.trim() ?? "";
   const tapAt = async (ratio) => {
+    if (!pdfBox) return pageText();
     const x = pdfBox.left + pdfBox.width * ratio;
     const y = pdfBox.top + pdfBox.height * 0.5;
     pdfStage.dispatchEvent(
@@ -375,11 +395,17 @@ const SCRIPT = String.raw`(async () => {
     await sleep(450);
     return pageText();
   };
-  const pdfStart = pageText();
-  const pdfRight = await tapAt(0.92);
-  const pdfLeft = await tapAt(0.08);
-  check("PDF 点右侧翻页", pdfRight !== pdfStart, pdfStart + " → " + pdfRight);
-  check("PDF 点左侧回翻", pdfLeft === pdfStart, pdfRight + " → " + pdfLeft);
+  if (pdfBox) {
+    const pdfStart = pageText();
+    const pdfRight = await tapAt(0.92);
+    const pdfLeft = await tapAt(0.08);
+    check("PDF 点右侧翻页", pdfRight !== pdfStart, pdfStart + " → " + pdfRight);
+    check("PDF 点左侧回翻", pdfLeft === pdfStart, pdfRight + " → " + pdfLeft);
+  } else {
+    // 舞台没渲染出来时只记录失败并继续，不让后续检查因为一个 null 全部丢失
+    check("PDF 点右侧翻页", false, "未找到 .pdf-stage，跳过");
+    check("PDF 点左侧回翻", false, "未找到 .pdf-stage，跳过");
+  }
   await back();
 
   // ---- 标签 ----
