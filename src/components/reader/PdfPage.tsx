@@ -23,6 +23,147 @@ interface Props {
   highlights?: PageHighlight[];
 }
 
+/*
+ * 文本层选区增强。
+ *
+ * 底层 TextLayer 只负责把每段文字摆到位置上；跨 span 拖选要连续，还需要官方
+ * TextLayerBuilder 的两样东西：容器末尾的 endOfContent 占位层，以及拖选期间的
+ * selecting 类。缺了它们，浏览器原生选区会在绝对定位的 span 之间断裂，表现为
+ * 「一句话被切成多块蓝色」。逻辑照抄 pdfjs-dist 6.5.438 的 web/pdf_viewer.mjs。
+ */
+interface TextLayerSelectionEntry {
+  end: HTMLElement;
+  onMouseDown: () => void;
+}
+
+const textLayerSelections = new Map<HTMLElement, TextLayerSelectionEntry>();
+let textLayerSelectionAC: AbortController | null = null;
+let isFirefoxOrModernChromium: boolean | undefined;
+let prevSelectionRange: Range | null = null;
+
+function resetTextLayerSelection(end: HTMLElement, textLayer: HTMLElement) {
+  textLayer.append(end);
+  end.style.width = "";
+  end.style.height = "";
+  textLayer.classList.remove("selecting");
+}
+
+function enableGlobalSelectionListener() {
+  if (textLayerSelectionAC) return;
+  textLayerSelectionAC = new AbortController();
+  const { signal } = textLayerSelectionAC;
+  let isPointerDown = false;
+
+  document.addEventListener("pointerdown", () => {
+    isPointerDown = true;
+  }, { signal });
+  document.addEventListener("pointerup", () => {
+    isPointerDown = false;
+    textLayerSelections.forEach(({ end }, layer) => resetTextLayerSelection(end, layer));
+  }, { signal });
+  window.addEventListener("blur", () => {
+    isPointerDown = false;
+    textLayerSelections.forEach(({ end }, layer) => resetTextLayerSelection(end, layer));
+  }, { signal });
+  document.addEventListener("keyup", () => {
+    if (!isPointerDown) {
+      textLayerSelections.forEach(({ end }, layer) => resetTextLayerSelection(end, layer));
+    }
+  }, { signal });
+
+  document.addEventListener("selectionchange", () => {
+    const selection = document.getSelection();
+    if (!selection || selection.rangeCount === 0) {
+      textLayerSelections.forEach(({ end }, layer) => resetTextLayerSelection(end, layer));
+      return;
+    }
+
+    const activeLayers = new Set<HTMLElement>();
+    for (let i = 0; i < selection.rangeCount; i++) {
+      const range = selection.getRangeAt(i);
+      if (range.collapsed && !isPointerDown) continue;
+      for (const layer of textLayerSelections.keys()) {
+        if (!activeLayers.has(layer) && range.intersectsNode(layer)) activeLayers.add(layer);
+      }
+    }
+    for (const [layer, { end }] of textLayerSelections) {
+      if (activeLayers.has(layer)) layer.classList.add("selecting");
+      else resetTextLayerSelection(end, layer);
+    }
+
+    if (isFirefoxOrModernChromium === undefined) {
+      const first = textLayerSelections.values().next().value as
+        | TextLayerSelectionEntry
+        | undefined;
+      if (!first) return;
+      isFirefoxOrModernChromium =
+        getComputedStyle(first.end).getPropertyValue("-moz-user-select") === "none";
+      if (!isFirefoxOrModernChromium) {
+        const brands = (
+          navigator as Navigator & { userAgentData?: { brands: { brand: string; version: string }[] } }
+        ).userAgentData?.brands;
+        const version =
+          brands?.find((b) => b.brand === "Chromium")?.version ??
+          /\bChrome\/(\d+)\b/.exec(navigator.userAgent)?.[1];
+        isFirefoxOrModernChromium = !!version && parseInt(version, 10) >= 148;
+      }
+    }
+    // 新版 Chromium 原生就能跨 span 连续取词，不需要挪占位层
+    if (isFirefoxOrModernChromium) return;
+
+    // 老 Chromium / Firefox：把 endOfContent 挪到选区锚点旁边，拖出文字范围时才不会跳回开头
+    const range = selection.getRangeAt(0);
+    const modifyStart =
+      !!prevSelectionRange &&
+      (range.compareBoundaryPoints(Range.END_TO_END, prevSelectionRange) === 0 ||
+        range.compareBoundaryPoints(Range.START_TO_END, prevSelectionRange) === 0);
+    let anchor: Node = modifyStart ? range.startContainer : range.endContainer;
+    if (anchor.nodeType === Node.TEXT_NODE) anchor = anchor.parentNode as Node;
+    if ((anchor as Element).classList?.contains("highlight")) anchor = anchor.parentNode as Node;
+    if (!modifyStart && range.endOffset === 0) {
+      do {
+        while (!anchor.previousSibling) anchor = anchor.parentNode as Node;
+        anchor = anchor.previousSibling as Node;
+      } while (!anchor.childNodes.length);
+    }
+    const parentLayer = (anchor as Element).parentElement?.closest<HTMLElement>(".pdf-text-layer");
+    const entry = parentLayer ? textLayerSelections.get(parentLayer) : undefined;
+    if (parentLayer && entry) {
+      entry.end.style.width = parentLayer.style.width;
+      entry.end.style.height = parentLayer.style.height;
+      entry.end.style.userSelect = "text";
+      anchor.parentElement?.insertBefore(entry.end, modifyStart ? anchor : anchor.nextSibling);
+    }
+    prevSelectionRange = range.cloneRange();
+  }, { signal });
+}
+
+function registerTextLayerSelection(container: HTMLElement) {
+  unregisterTextLayerSelection(container);
+  const end = document.createElement("div");
+  end.className = "endOfContent";
+  container.append(end);
+  const onMouseDown = () => container.classList.add("selecting");
+  container.addEventListener("mousedown", onMouseDown);
+  textLayerSelections.set(container, { end, onMouseDown });
+  enableGlobalSelectionListener();
+}
+
+function unregisterTextLayerSelection(container: HTMLElement) {
+  const entry = textLayerSelections.get(container);
+  if (entry) {
+    container.removeEventListener("mousedown", entry.onMouseDown);
+    entry.end.remove();
+    textLayerSelections.delete(container);
+  }
+  container.classList.remove("selecting");
+  if (textLayerSelections.size === 0) {
+    textLayerSelectionAC?.abort();
+    textLayerSelectionAC = null;
+    prevSelectionRange = null;
+  }
+}
+
 /**
  * 单页渲染单元。分页模式直接渲染，滚动模式交给 IntersectionObserver，
  * 离屏页只占位不建 canvas —— 这是 720 页文档内存不爆的关键。
@@ -67,6 +208,7 @@ export default function PdfPage({
     if (!visible) return;
     let cancelled = false;
     let task: { cancel: () => void } | null = null;
+    const container = textRef.current;
 
     (async () => {
       try {
@@ -98,7 +240,6 @@ export default function PdfPage({
          * 它只把每段文字的位置算好塞进 DOM，选中与取矩形交给浏览器。
          * 这层必须与 canvas 同尺寸同位置，否则选出来的框会偏。
          */
-        const container = textRef.current;
         if (container) {
           const textContent = await page.getTextContent();
           if (cancelled) return;
@@ -110,6 +251,8 @@ export default function PdfPage({
           const { TextLayer } = await import("pdfjs-dist");
           const layer = new TextLayer({ textContentSource: textContent, container, viewport });
           await layer.render();
+          // 渲染完成后再挂选区占位层；其间若已卸载/换页，就不注册
+          if (!cancelled) registerTextLayerSelection(container);
         }
         page.cleanup();
       } catch (e) {
@@ -124,6 +267,7 @@ export default function PdfPage({
     return () => {
       cancelled = true;
       task?.cancel();
+      if (container) unregisterTextLayerSelection(container);
     };
   }, [visible, doc, index, scale, rotation]);
 

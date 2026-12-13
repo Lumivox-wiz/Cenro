@@ -69,13 +69,43 @@ await new Promise((r) => ws.addEventListener("open", r, { once: true }));
 
 let seq = 0;
 const pending = new Map();
+/* 页面侧的异常与告警：崩溃时这些信息比 CDP 抛出的堆栈更接近真实原因 */
+const pageIssues = [];
+const addPageIssue = (line) => {
+  const text = String(line || "").trim();
+  if (!text) return;
+  if (pageIssues[pageIssues.length - 1] === text) return;
+  if (pageIssues.length < 40) pageIssues.push(text);
+};
 ws.addEventListener("message", (ev) => {
   const msg = JSON.parse(ev.data);
+  if (msg.method === "Runtime.exceptionThrown") {
+    const d = msg.params.exceptionDetails;
+    addPageIssue("EXCEPTION  " + String(d.exception?.description || d.text || "").split("\n")[0].slice(0, 220));
+  } else if (msg.method === "Log.entryAdded") {
+    const e = msg.params.entry;
+    if (e.level === "error" || e.level === "warning") {
+      addPageIssue(e.level.toUpperCase() + "  " + String(e.text || "").slice(0, 220));
+    }
+  } else if (msg.method === "Runtime.consoleAPICalled") {
+    const type = msg.params.type;
+    const text = (msg.params.args || []).map((a) => a.value ?? a.description ?? "").join(" ");
+    if (type === "error" || type === "warning") {
+      addPageIssue(type.toUpperCase() + "  " + text.slice(0, 220));
+    } else if ((type === "log" || type === "info") && text.includes("[vite]")) {
+      addPageIssue("VITE  " + text.slice(0, 160));
+    }
+  }
   if (msg.id && pending.has(msg.id)) {
     pending.get(msg.id)(msg);
     pending.delete(msg.id);
   }
 });
+function printPageIssues() {
+  if (!pageIssues.length) return;
+  console.log(`\n页面异常 / 控制台错误（${pageIssues.length}）：`);
+  for (const line of pageIssues) console.log("  " + line);
+}
 const send = (method, params = {}) =>
   new Promise((resolve) => {
     const id = ++seq;
@@ -98,16 +128,34 @@ async function evaluate(expression) {
 
 await send("Page.enable");
 await send("Runtime.enable");
+await send("Log.enable");
 await send("Emulation.setFocusEmulationEnabled", { enabled: true });
 await send("Page.bringToFront");
 await send("Page.navigate", { url: URL_BASE });
 await sleep(2500);
+try {
+  console.log("主页面：", await evaluate("location.href + ' | ' + document.title + ' | ' + navigator.userAgent"));
+} catch {
+  /* 上下文可能已重建 */
+}
 
 /* 页面里跑的一段：全部断言都在这里，宿主只负责收发 */
 const SCRIPT = String.raw`(async () => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  /** 轮询等待页面就绪：固定 sleep 在机器忙时会把「还没加载完」误判成失败 */
+  const waitFor = async (fn, ms = 8000) => {
+    const t0 = Date.now();
+    while (Date.now() - t0 < ms) {
+      const v = fn();
+      if (v) return v;
+      await sleep(80);
+    }
+    return null;
+  };
   const out = [];
   const check = (name, ok, detail) => out.push({ name, ok: !!ok, detail: detail ?? "" });
+  /* 宿主每 1.5s 轮询这个数组做增量输出：崩了也能看到前文 */
+  globalThis.__smokeOut = out;
   const prefs = () => JSON.parse(localStorage.getItem("reader.prefs.v1") || "{}");
   const setRange = (el, value) => {
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
@@ -124,9 +172,43 @@ const SCRIPT = String.raw`(async () => {
   };
 
   const shelf = () => document.querySelectorAll(".book-card").length;
+  /* 崩溃时用这段状态判断是「应用空白」还是「停在阅读器里没回去」 */
+  const snapshot = () => {
+    const topbar = document.querySelector(".reader-topbar");
+    const root = document.getElementById("root");
+    let badRes = 0;
+    try {
+      badRes = performance
+        .getEntriesByType("resource")
+        .filter((entry) => entry.responseStatus >= 400).length;
+    } catch {
+      /* 老内核没有 responseStatus */
+    }
+    return [
+      "href=" + location.href,
+      "title=" + (document.title || "无"),
+      "ready=" + document.readyState,
+      "root-children=" + (root ? root.childElementCount : -1),
+      "books=" + document.querySelectorAll(".book-card").length,
+      "reader-shell=" + (document.querySelector(".reader-shell") ? "有" : "无"),
+      "topbar=" + (topbar ? (topbar.getAttribute("data-hidden") === "true" ? "收起" : "显示") : "无"),
+      "back-btn=" + (document.querySelector('.reader-topbar button[aria-label="返回书架"]') ? "有" : "无"),
+      "error=" + (document.querySelector(".reader-error")?.textContent?.trim().slice(0, 40) || "无"),
+      "bad-res=" + badRes,
+      "body=" + (document.body?.innerText || "").replace(/\s+/g, " ").slice(0, 60),
+    ].join("；");
+  };
+  globalThis.__smokeSnapshot = snapshot;
   const back = async () => {
     document.querySelector('.reader-topbar button[aria-label="返回书架"]')?.click();
+    // 书架渲染要时间：CI 机器慢，固定 sleep 会把「还没回来」当成「已经回来」
+    const ok = await waitFor(() => document.querySelectorAll(".book-card").length > 0, 5000);
+    if (!ok) {
+      check("返回书架", false, "5s 内书架没出现｜" + snapshot());
+      return false;
+    }
     await sleep(700);
+    return true;
   };
   const open = async (title) => {
     const card = [...document.querySelectorAll(".book-card")].find((el) => (el.textContent || "").includes(title));
@@ -146,6 +228,9 @@ const SCRIPT = String.raw`(async () => {
   };
 
   // ---- 书架 ----
+  // CI 机器慢，先给应用启动留时间；没起来时把整页状态打出来
+  const booted = await waitFor(() => document.querySelector(".book-card"), 20000);
+  if (!booted) check("应用启动", false, snapshot());
   check("书架渲染", shelf() > 0, shelf() + " 本");
   check(
     "分类计数",
@@ -220,7 +305,7 @@ const SCRIPT = String.raw`(async () => {
   await back();
 
   // ---- PDF 标注：选中文本层的一段字，划一条线 ----
-  await open("建筑十书");
+  const pdfOpened = await open("建筑十书");
   const pdfSpan = document.querySelector(".pdf-text-layer span");
   if (pdfSpan && pdfSpan.firstChild) {
     const range = document.createRange();
@@ -234,7 +319,15 @@ const SCRIPT = String.raw`(async () => {
     [...document.querySelectorAll(".sel-bar .sel-btn")].find((b) => b.textContent.includes("高亮"))?.click();
     await sleep(900);
   }
-  check("PDF 文本层", !!pdfSpan, "可选中的文字层");
+  check(
+    "PDF 文本层",
+    !!pdfSpan,
+    pdfSpan
+      ? "可选中的文字层"
+      : pdfOpened
+        ? "阅读器已打开，但没有文本层 span"
+        : "没打开：书架里找不到「建筑十书」或阅读器未挂载",
+  );
   check("PDF 划词落库", document.querySelectorAll(".pdf-hl").length > 0, "页内划线");
 
   // ---- PDF 点左右翻页 ----
@@ -242,10 +335,20 @@ const SCRIPT = String.raw`(async () => {
   window.getSelection()?.removeAllRanges();
   await sleep(150);
   const pdfStage = document.querySelector(".pdf-stage");
-  const pdfBox = pdfStage.getBoundingClientRect();
+  const pdfBox = pdfStage ? pdfStage.getBoundingClientRect() : null;
+  check(
+    "PDF 舞台",
+    !!pdfStage,
+    pdfStage
+      ? ""
+      : document.querySelector(".reader-shell")
+        ? "有阅读器壳但没有 .pdf-stage（视图未挂载）"
+        : "阅读器未打开",
+  );
   const pageText = () =>
     document.querySelector(".reader-page-indicator")?.textContent?.trim() ?? "";
   const tapAt = async (ratio) => {
+    if (!pdfBox) return pageText();
     const x = pdfBox.left + pdfBox.width * ratio;
     const y = pdfBox.top + pdfBox.height * 0.5;
     pdfStage.dispatchEvent(
@@ -259,11 +362,17 @@ const SCRIPT = String.raw`(async () => {
     await sleep(450);
     return pageText();
   };
-  const pdfStart = pageText();
-  const pdfRight = await tapAt(0.92);
-  const pdfLeft = await tapAt(0.08);
-  check("PDF 点右侧翻页", pdfRight !== pdfStart, pdfStart + " → " + pdfRight);
-  check("PDF 点左侧回翻", pdfLeft === pdfStart, pdfRight + " → " + pdfLeft);
+  if (pdfBox) {
+    const pdfStart = pageText();
+    const pdfRight = await tapAt(0.92);
+    const pdfLeft = await tapAt(0.08);
+    check("PDF 点右侧翻页", pdfRight !== pdfStart, pdfStart + " → " + pdfRight);
+    check("PDF 点左侧回翻", pdfLeft === pdfStart, pdfRight + " → " + pdfLeft);
+  } else {
+    // 舞台没渲染出来时只记录失败并继续，不让后续检查因为一个 null 全部丢失
+    check("PDF 点右侧翻页", false, "未找到 .pdf-stage，跳过");
+    check("PDF 点左侧回翻", false, "未找到 .pdf-stage，跳过");
+  }
   await back();
 
   // ---- 标签 ----
@@ -451,7 +560,7 @@ const SCRIPT = String.raw`(async () => {
   await clickItem("关于");
   check(
     "关于页版本",
-    (document.querySelector(".about-version")?.textContent || "").includes("1.0.2"),
+    (document.querySelector(".about-version")?.textContent || "").includes("1.0.3"),
     document.querySelector(".about-version")?.textContent ?? "",
   );
   const aboutLabels = [...document.querySelectorAll(".about-row-label")].map((e) => e.textContent);
@@ -540,7 +649,27 @@ const NARROW_SCRIPT = String.raw`(async () => {
   return out;
 })()`;
 
-let rows;
+/* 增量回传：页面脚本每完成一项就打印一行，中途崩了也留着前面的结果 */
+const collected = [];
+let printed = 0;
+const flushIncremental = async () => {
+  try {
+    const n = await evaluate("window.__smokeOut ? window.__smokeOut.length : 0");
+    if (typeof n !== "number" || n <= printed) return;
+    const chunk = await evaluate(`JSON.stringify(window.__smokeOut.slice(${printed}, ${n}))`);
+    for (const item of JSON.parse(chunk)) {
+      collected.push(item);
+      console.log(`· ${item.ok ? "✓" : "✗"} ${item.name}${item.detail ? "  " + item.detail : ""}`);
+    }
+    printed = n;
+  } catch {
+    /* 页面正在导航或上下文已销毁 */
+  }
+};
+const poller = setInterval(() => void flushIncremental(), 1500);
+
+let rows = null;
+let crash = null;
 try {
   rows = await evaluate(SCRIPT);
   await send("Emulation.setDeviceMetricsOverride", {
@@ -551,7 +680,26 @@ try {
   });
   await sleep(500);
   rows = rows.concat(await evaluate(NARROW_SCRIPT));
+} catch (e) {
+  crash = e;
 } finally {
+  clearInterval(poller);
+  if (crash) {
+    await flushIncremental();
+    let snap = "";
+    try {
+      snap = await evaluate("window.__smokeSnapshot ? window.__smokeSnapshot() : 'no-snapshot'");
+    } catch {
+      /* 上下文已经没了 */
+    }
+    console.error(`\n冒烟中断：${String(crash).split("\n")[0].slice(0, 300)}`);
+    if (snap) console.error(`页面状态：${snap}`);
+    if (collected.length) {
+      const failedSoFar = collected.filter((row) => !row.ok).length;
+      console.error(`中断前已完成 ${collected.length} 项，失败 ${failedSoFar} 项（明细见上方增量输出）`);
+    }
+    printPageIssues();
+  }
   ws.close();
   edge.kill();
   try {
@@ -560,6 +708,9 @@ try {
     /* Windows 上偶发占用，忽略 */
   }
 }
+if (crash) process.exit(1);
+
+printPageIssues();
 
 let failed = 0;
 for (const row of rows) {

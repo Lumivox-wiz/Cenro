@@ -940,6 +940,28 @@
   background: rgba(64, 140, 255, 0.28);
 }
 
+/*
+ * 选区占位层（endOfContent），照抄 pdf.js 官方 text_layer_builder.css。
+ *
+ * 它平时落在文本层下方（inset: 100% 0 0），拖选时升到整层（top: 0），
+ * 让浏览器在绝对定位的 span 之间保持连续选区，不被切成碎块。
+ * 必须放在 `.pdf-text-layer > :not(.markedContent)` 之后：那条规则会给所有子元素
+ * 补 z-index:1 / user-select:text / cursor:text，这里靠同权重后置覆盖回来。
+ */
+.pdf-text-layer .endOfContent {
+  display: block;
+  position: absolute;
+  inset: 100% 0 0;
+  z-index: 0;
+  cursor: default;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.pdf-text-layer.selecting .endOfContent {
+  top: 0;
+}
+
 .pdf-hl {
   position: absolute;
   border-radius: 2px;
