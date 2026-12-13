@@ -210,6 +210,10 @@ export default function PdfPage({
     let task: { cancel: () => void } | null = null;
     const container = textRef.current;
 
+    // 缩放 / 旋转时先清掉旧文本层：画布已经按新尺寸重绘，旧字号的字会短暂压在
+    // 新画面上，看起来像文字重叠。清空后等新文本层就绪，中间只有一瞬没有文字。
+    if (container) container.replaceChildren();
+
     (async () => {
       try {
         const page = await doc.getPage(index + 1);

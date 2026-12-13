@@ -40,8 +40,10 @@ export default function SelectionActions({ getRoot, enabled, busy, resolve, onCr
   const cardRef = useRef<HTMLDivElement>(null);
   const areaRef = useRef<HTMLTextAreaElement>(null);
   const timer = useRef<number | undefined>(undefined);
+  /** 拖选进行中：此时不弹浮条，否则指针下面会冒出一块可点区域，把拖选打断 */
+  const pointerDown = useRef(false);
 
-  // 选区变化：防抖 140ms，拖动过程里不会疯狂重渲染
+  // 选区变化：防抖 140ms；拖选期间只在松手后才解析并显示
   useEffect(() => {
     if (!enabled) {
       setTarget(null);
@@ -49,23 +51,47 @@ export default function SelectionActions({ getRoot, enabled, busy, resolve, onCr
       return;
     }
 
+    const evaluate = () => {
+      const root = rootOf.current();
+      if (!root) return;
+      const next = (resolveOf.current ?? readSelection)(root);
+      // 选到正文外（工具栏、输入框）就当没选
+      setTarget(next);
+    };
+
     const onSelectionChange = () => {
       // 写笔记时选区必然已经收起，这时候不能再跟着清掉快照
       if (noteMode) return;
+      // 拖选过程中浏览器会连续触发 selectionchange；浮条必须等松手再出现
+      if (pointerDown.current) return;
       window.clearTimeout(timer.current);
-      timer.current = window.setTimeout(() => {
-        const root = rootOf.current();
-        if (!root) return;
-        const next = (resolveOf.current ?? readSelection)(root);
-        // 选到正文外（工具栏、输入框）就当没选
-        setTarget(next);
-      }, 140);
+      timer.current = window.setTimeout(evaluate, 140);
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      // 点在浮条自身上不算（点按钮不该被当成新一轮拖选）
+      if (cardRef.current?.contains(e.target as Node)) return;
+      pointerDown.current = true;
+    };
+
+    const onPointerUp = () => {
+      if (!pointerDown.current) return;
+      pointerDown.current = false;
+      window.clearTimeout(timer.current);
+      // 松手后再等一下，让浏览器把最终选区定下来
+      timer.current = window.setTimeout(evaluate, 60);
     };
 
     document.addEventListener("selectionchange", onSelectionChange);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("pointerup", onPointerUp, true);
+    document.addEventListener("pointercancel", onPointerUp, true);
     return () => {
       window.clearTimeout(timer.current);
       document.removeEventListener("selectionchange", onSelectionChange);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("pointerup", onPointerUp, true);
+      document.removeEventListener("pointercancel", onPointerUp, true);
     };
   }, [enabled, noteMode]);
 
