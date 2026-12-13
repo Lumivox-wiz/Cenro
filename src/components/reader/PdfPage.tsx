@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import { logError } from "../../lib/log";
 import type { AnnotationKind } from "../../api";
+import { registerPdfSelectionPaint, unregisterPdfSelectionPaint } from "../../lib/pdfSelectionPaint";
 
 /** 画在页面上的一条标注：矩形已是归一化值（0–1），与缩放无关 */
 export interface PageHighlight {
@@ -180,6 +181,7 @@ export default function PdfPage({
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const textRef = useRef<HTMLDivElement>(null);
+  const selRef = useRef<HTMLDivElement>(null);
   const [visible, setVisible] = useState(!lazy);
   const [size, setSize] = useState<{ w: number; h: number } | null>(null);
 
@@ -275,6 +277,15 @@ export default function PdfPage({
     };
   }, [visible, doc, index, scale, rotation]);
 
+  // 视觉选区层：随页面挂载注册；选区变化由模块统一监听，这里只提供页面与图层
+  useEffect(() => {
+    const page = wrapRef.current;
+    const layer = selRef.current;
+    if (!page || !layer) return;
+    registerPdfSelectionPaint(page, layer);
+    return () => unregisterPdfSelectionPaint(page);
+  }, []);
+
   return (
     <div
       className="pdf-page"
@@ -286,6 +297,8 @@ export default function PdfPage({
         <>
           <canvas ref={canvasRef} className="pdf-canvas" />
           <div className="pdf-text-layer" ref={textRef} />
+          {/* 原生 ::selection 在 PDF 文本层上会画断，用这一层自绘蓝色选区 */}
+          <div className="pdf-sel-layer" ref={selRef} aria-hidden="true" />
           {highlights && highlights.length > 0 && (
             <div className="pdf-hl-layer" aria-hidden="true">
               {highlights.flatMap((item) =>
