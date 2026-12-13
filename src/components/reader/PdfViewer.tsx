@@ -27,6 +27,7 @@ import PdfPage, { type PageHighlight } from "./PdfPage";
 import SelectionActions from "./SelectionActions";
 import { logError } from "../../lib/log";
 import type { SelectionTarget } from "../../lib/highlight";
+import { mergeSelectionRects } from "../../lib/pdfHighlightRects";
 import ShortcutHelp, { type HelpSection } from "./ShortcutHelp";
 
 type PdfjsModule = typeof import("pdfjs-dist");
@@ -66,22 +67,23 @@ function readPdfSelection(root: HTMLElement): SelectionTarget | null {
   if (box.width <= 0 || box.height <= 0) return null;
 
   const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
-  const rects: [number, number, number, number][] = [];
-  let first: DOMRect | null = null;
 
-  for (const r of Array.from(range.getClientRects())) {
-    if (r.width < 1 || r.height < 1) continue;
-    // 只要落在这页里的；跨页的其余部分丢掉
-    if (r.bottom < box.top - 2 || r.top > box.bottom + 2) continue;
-    if (!first) first = r;
-    rects.push([
-      clamp01((r.left - box.left) / box.width),
-      clamp01((r.top - box.top) / box.height),
-      clamp01((r.right - box.left) / box.width),
-      clamp01((r.bottom - box.top) / box.height),
-    ]);
-  }
-  if (!first || rects.length === 0) return null;
+  // 只要落在这页里的；跨页的其余部分丢掉
+  const pageRects = Array.from(range.getClientRects()).filter(
+    (r) => r.width >= 1 && r.height >= 1 && !(r.bottom < box.top - 2 || r.top > box.bottom + 2),
+  );
+  // 逐 span 的碎矩形在 mergeSelectionRects 里按行接成整条；双栏/表格列按间隙分段。
+  // 这条链路同时供高亮与笔记使用，样式见 reader.css 的 .pdf-hl-*。
+  const merged = mergeSelectionRects(pageRects);
+  if (merged.length === 0) return null;
+
+  const first = merged[0];
+  const rects: [number, number, number, number][] = merged.map((r) => [
+    clamp01((r.left - box.left) / box.width),
+    clamp01((r.top - box.top) / box.height),
+    clamp01((r.right - box.left) / box.width),
+    clamp01((r.bottom - box.top) / box.height),
+  ]);
 
   return {
     anchor: { start: 0, len: 0, page: pageIndex, rects },

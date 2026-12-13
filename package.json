@@ -12,7 +12,8 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "prebuild": "node scripts/check-version.mjs && node scripts/copy-pdfjs-assets.mjs",
-    "smoke": "node scripts/smoke.mjs"
+    "smoke": "node scripts/smoke.mjs",
+    "test:pdf-rects": "node scripts/test-pdf-rects.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
