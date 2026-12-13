@@ -89,9 +89,11 @@ ws.addEventListener("message", (ev) => {
     }
   } else if (msg.method === "Runtime.consoleAPICalled") {
     const type = msg.params.type;
+    const text = (msg.params.args || []).map((a) => a.value ?? a.description ?? "").join(" ");
     if (type === "error" || type === "warning") {
-      const text = (msg.params.args || []).map((a) => a.value ?? a.description ?? "").join(" ").slice(0, 220);
-      addPageIssue(type.toUpperCase() + "  " + text);
+      addPageIssue(type.toUpperCase() + "  " + text.slice(0, 220));
+    } else if ((type === "log" || type === "info") && text.includes("[vite]")) {
+      addPageIssue("VITE  " + text.slice(0, 160));
     }
   }
   if (msg.id && pending.has(msg.id)) {
@@ -168,12 +170,27 @@ const SCRIPT = String.raw`(async () => {
   /* 崩溃时用这段状态判断是「应用空白」还是「停在阅读器里没回去」 */
   const snapshot = () => {
     const topbar = document.querySelector(".reader-topbar");
+    const root = document.getElementById("root");
+    let badRes = 0;
+    try {
+      badRes = performance
+        .getEntriesByType("resource")
+        .filter((entry) => entry.responseStatus >= 400).length;
+    } catch {
+      /* 老内核没有 responseStatus */
+    }
     return [
-      "reader-shell=" + (document.querySelector(".reader-shell") ? "有" : "无"),
+      "href=" + location.href,
+      "title=" + (document.title || "无"),
+      "ready=" + document.readyState,
+      "root-children=" + (root ? root.childElementCount : -1),
       "books=" + document.querySelectorAll(".book-card").length,
+      "reader-shell=" + (document.querySelector(".reader-shell") ? "有" : "无"),
       "topbar=" + (topbar ? (topbar.getAttribute("data-hidden") === "true" ? "收起" : "显示") : "无"),
       "back-btn=" + (document.querySelector('.reader-topbar button[aria-label="返回书架"]') ? "有" : "无"),
       "error=" + (document.querySelector(".reader-error")?.textContent?.trim().slice(0, 40) || "无"),
+      "bad-res=" + badRes,
+      "body=" + (document.body?.innerText || "").replace(/\s+/g, " ").slice(0, 60),
     ].join("；");
   };
   globalThis.__smokeSnapshot = snapshot;
@@ -220,6 +237,9 @@ const SCRIPT = String.raw`(async () => {
   };
 
   // ---- 书架 ----
+  // CI 机器慢，先给应用启动留时间；没起来时把整页状态打出来
+  const booted = await waitFor(() => document.querySelector(".book-card"), 20000);
+  if (!booted) check("应用启动", false, snapshot());
   check("书架渲染", shelf() > 0, shelf() + " 本");
   check(
     "分类计数",
@@ -781,6 +801,11 @@ const pagingUrl = new URL(URL_BASE);
 pagingUrl.searchParams.set("shelf", "600");
 await send("Page.navigate", { url: pagingUrl.toString() });
 await sleep(2500);
+try {
+  console.log("分页页：", await evaluate("location.href + ' | ' + document.title + ' | ' + navigator.userAgent"));
+} catch {
+  /* 上下文可能已重建 */
+}
 let pagingRows = [];
 try {
   pagingRows = await evaluate(PAGING_SCRIPT);
@@ -789,6 +814,11 @@ try {
 }
 await send("Page.navigate", { url: URL_BASE });
 await sleep(2500);
+try {
+  console.log("主页面：", await evaluate("location.href + ' | ' + document.title + ' | ' + navigator.userAgent"));
+} catch {
+  /* 上下文可能已重建 */
+}
 
 /* 增量回传：页面脚本每完成一项就打印一行，中途崩了也留着前面的结果 */
 const collected = [];
@@ -838,6 +868,12 @@ try {
     if (collected.length) {
       const failedSoFar = collected.filter((row) => !row.ok).length;
       console.error(`中断前已完成 ${collected.length} 项，失败 ${failedSoFar} 项（明细见上方增量输出）`);
+    }
+    if (pagingRows.length) {
+      console.error("分页脚本结果：");
+      for (const row of pagingRows) {
+        console.error(`  ${row.ok ? "✓" : "✗"} ${row.name}${row.detail ? "  " + row.detail : ""}`);
+      }
     }
     printPageIssues();
   }
