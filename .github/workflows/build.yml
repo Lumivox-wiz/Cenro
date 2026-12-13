@@ -145,6 +145,13 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      # MSI 打包会把 target/release 下所有 *.dll 都带上（tauri-bundler 的已知行为），
+      # rust-cache 可能按前缀回退恢复出其它分支的残留 DLL（如 main 的 OCR 依赖
+      # DirectML.dll），light.exe 找不到文件就会失败。Cenro 正式构建不依赖旁加载 DLL。
+      - name: Remove stray DLLs from cached target
+        shell: pwsh
+        run: Remove-Item "src-tauri/target/release/*.dll" -Force -ErrorAction SilentlyContinue
+
       - name: Build
         uses: tauri-apps/tauri-action@v0
         env:
