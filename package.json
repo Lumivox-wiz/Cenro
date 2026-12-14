@@ -15,6 +15,7 @@
     "check:css": "node scripts/check-css.mjs",
     "check:contrast": "node scripts/check-contrast.mjs",
     "smoke": "node scripts/smoke.mjs",
+    "test:pdf-rects": "node scripts/test-pdf-rects.mjs",
     "eval:translation": "node scripts/eval-translation.mjs"
   },
   "dependencies": {

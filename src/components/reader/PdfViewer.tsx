@@ -24,6 +24,7 @@ import { focusChromeBand } from "../../lib/a11y";
 import { useAnnounce } from "../../lib/useAnnounce";
 import { useFocusTrap } from "../../lib/useFocusTrap";
 import PdfPage, { type PageHighlight } from "./PdfPage";
+import { mergeSelectionRects } from "../../lib/pdfHighlightRects";
 import SelectionActions from "./SelectionActions";
 import { logError } from "../../lib/log";
 import { buildIndex, looksScanned, ocrApi, type OcrStatus } from "../../lib/ocr";
@@ -67,22 +68,48 @@ function readPdfSelection(root: HTMLElement): SelectionTarget | null {
   if (box.width <= 0 || box.height <= 0) return null;
 
   const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
-  const rects: [number, number, number, number][] = [];
-  let first: DOMRect | null = null;
 
-  for (const r of Array.from(range.getClientRects())) {
-    if (r.width < 1 || r.height < 1) continue;
-    // 只要落在这页里的；跨页的其余部分丢掉
-    if (r.bottom < box.top - 2 || r.top > box.bottom + 2) continue;
-    if (!first) first = r;
-    rects.push([
-      clamp01((r.left - box.left) / box.width),
-      clamp01((r.top - box.top) / box.height),
-      clamp01((r.right - box.left) / box.width),
-      clamp01((r.bottom - box.top) / box.height),
-    ]);
-  }
-  if (!first || rects.length === 0) return null;
+  // 只要落在这页里的；跨页的其余部分丢掉
+  const pageRects = Array.from(range.getClientRects()).filter(
+    (r) => r.width >= 1 && r.height >= 1 && !(r.bottom < box.top - 2 || r.top > box.bottom + 2),
+  );
+  // 逐 span 的碎矩形在 mergeSelectionRects 里按行接成整条；双栏/表格列按间隙分段。
+  // 这条链路同时供高亮与笔记使用，样式见 reader.css 的 .pdf-hl-*。
+  const mergedRects = mergeSelectionRects(pageRects);
+  if (mergedRects.length === 0) return null;
+
+  /*
+   * 合并后的上下边界来自选区矩形（行框），再用文字层 span 的实际字框校正一次：
+   * 上沿贴文字顶、下沿到基线以下。.pdf-hl-highlight 只画矩形下半条（45% 起），
+   * 矩形太小时那半条就只剩一根线——实机（手册第 6 页）上看着像删除线。
+   */
+  const layer = pageEl.querySelector<HTMLElement>(".pdf-text-layer");
+  const spanBoxes = layer
+    ? Array.from(layer.querySelectorAll<HTMLElement>("span")).map((s) => s.getBoundingClientRect())
+    : [];
+  const merged = mergedRects.map((m) => {
+    const lineSpans = spanBoxes.filter(
+      (s) =>
+        s.right > m.left &&
+        s.left < m.right &&
+        Math.min(s.bottom, m.bottom) - Math.max(s.top, m.top) > 0,
+    );
+    if (lineSpans.length === 0) return m;
+    return {
+      left: m.left,
+      right: m.right,
+      top: Math.min(...lineSpans.map((s) => s.top)),
+      bottom: Math.max(...lineSpans.map((s) => s.bottom)),
+    };
+  });
+
+  const first = merged[0];
+  const rects: [number, number, number, number][] = merged.map((r) => [
+    clamp01((r.left - box.left) / box.width),
+    clamp01((r.top - box.top) / box.height),
+    clamp01((r.right - box.left) / box.width),
+    clamp01((r.bottom - box.top) / box.height),
+  ]);
 
   return {
     anchor: { start: 0, len: 0, page: pageIndex, rects },
@@ -692,6 +719,10 @@ export default function PdfViewer({
         if (Date.now() - down.t > 250) return;
       }
 
+      // 点在文字上不翻页：否则正文左右各 25% 的整片文字都点不了（一点就翻页），
+      // 拖选虽然不受影响，但「点选单个词」在这些区域完全不可用。空白处照常翻页。
+      if (target.closest(".pdf-text-layer span")) return;
+
       const selection = window.getSelection();
       if (selection && !selection.isCollapsed) {
         selection.removeAllRanges();
@@ -1228,6 +1259,7 @@ export default function PdfViewer({
         enabled={!error && !!doc}
         busy={markBusy}
         resolve={readPdfSelection}
+        resetKey={`${book.id}|${page}|${scale.toFixed(4)}|${rotation}`}
         onCreate={(kind, target, note) => void createMark(kind, target, note)}
       />
 

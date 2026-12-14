@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import { logError } from "../../lib/log";
 import type { AnnotationKind } from "../../api";
+import { registerPdfSelectionPaint, unregisterPdfSelectionPaint } from "../../lib/pdfSelectionPaint";
 
 /** 画在页面上的一条标注：矩形已是归一化值（0–1），与缩放无关 */
 export interface PageHighlight {
@@ -40,6 +41,21 @@ const textLayerSelections = new Map<HTMLElement, TextLayerSelectionEntry>();
 let textLayerSelectionAC: AbortController | null = null;
 let isFirefoxOrModernChromium: boolean | undefined;
 let prevSelectionRange: Range | null = null;
+
+/**
+ * 现代引擎（Chromium ≥148 / Firefox）原生就能跨 span 连续取词，
+ * 不需要 endOfContent 占位层。判定与下方挂载逻辑共用同一份表达式。
+ */
+function isModernSelectionEngine(end: HTMLElement): boolean {
+  if (getComputedStyle(end).getPropertyValue("-moz-user-select") === "none") return true;
+  const brands = (
+    navigator as Navigator & { userAgentData?: { brands: { brand: string; version: string }[] } }
+  ).userAgentData?.brands;
+  const version =
+    brands?.find((b) => b.brand === "Chromium")?.version ??
+    /\bChrome\/(\d+)\b/.exec(navigator.userAgent)?.[1];
+  return !!version && parseInt(version, 10) >= 148;
+}
 
 function resetTextLayerSelection(end: HTMLElement, textLayer: HTMLElement) {
   textLayer.append(end);
@@ -96,17 +112,7 @@ function enableGlobalSelectionListener() {
         | TextLayerSelectionEntry
         | undefined;
       if (!first) return;
-      isFirefoxOrModernChromium =
-        getComputedStyle(first.end).getPropertyValue("-moz-user-select") === "none";
-      if (!isFirefoxOrModernChromium) {
-        const brands = (
-          navigator as Navigator & { userAgentData?: { brands: { brand: string; version: string }[] } }
-        ).userAgentData?.brands;
-        const version =
-          brands?.find((b) => b.brand === "Chromium")?.version ??
-          /\bChrome\/(\d+)\b/.exec(navigator.userAgent)?.[1];
-        isFirefoxOrModernChromium = !!version && parseInt(version, 10) >= 148;
-      }
+      isFirefoxOrModernChromium = isModernSelectionEngine(first.end);
     }
     // 新版 Chromium 原生就能跨 span 连续取词，不需要挪占位层
     if (isFirefoxOrModernChromium) return;
@@ -143,6 +149,19 @@ function registerTextLayerSelection(container: HTMLElement) {
   const end = document.createElement("div");
   end.className = "endOfContent";
   container.append(end);
+  /*
+   * 现代 Chromium / Firefox 直接不启用这套增强。
+   *
+   * endOfContent 在拖选时会被升到整层（.selecting 时 top:0），它带着
+   * user-select:none：指针一旦离开文字 span（行尾、行间空隙），Chromium
+   * 会把选区终点冻结在离开前的位置——实机表现为「行尾最后一个字选不中」
+   * 和「跨行拖选在行间隙截断」。现代引擎原生支持跨 span 连续取词，
+   * 这段占位层只对旧 Chromium 有意义。
+   */
+  if (isModernSelectionEngine(end)) {
+    end.remove();
+    return;
+  }
   const onMouseDown = () => container.classList.add("selecting");
   container.addEventListener("mousedown", onMouseDown);
   textLayerSelections.set(container, { end, onMouseDown });
@@ -180,6 +199,7 @@ export default function PdfPage({
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const textRef = useRef<HTMLDivElement>(null);
+  const selRef = useRef<HTMLDivElement>(null);
   const [visible, setVisible] = useState(!lazy);
   const [size, setSize] = useState<{ w: number; h: number } | null>(null);
 
@@ -209,6 +229,10 @@ export default function PdfPage({
     let cancelled = false;
     let task: { cancel: () => void } | null = null;
     const container = textRef.current;
+
+    // 缩放 / 旋转时先清掉旧文本层：画布已经按新尺寸重绘，旧字号的字会短暂压在
+    // 新画面上，看起来像文字重叠。清空后等新文本层就绪，中间只有一瞬没有文字。
+    if (container) container.replaceChildren();
 
     (async () => {
       try {
@@ -271,6 +295,15 @@ export default function PdfPage({
     };
   }, [visible, doc, index, scale, rotation]);
 
+  // 视觉选区层：随页面挂载注册；选区变化由模块统一监听，这里只提供页面与图层
+  useEffect(() => {
+    const page = wrapRef.current;
+    const layer = selRef.current;
+    if (!page || !layer) return;
+    registerPdfSelectionPaint(page, layer);
+    return () => unregisterPdfSelectionPaint(page);
+  }, []);
+
   return (
     <div
       className="pdf-page"
@@ -282,6 +315,8 @@ export default function PdfPage({
         <>
           <canvas ref={canvasRef} className="pdf-canvas" />
           <div className="pdf-text-layer" ref={textRef} />
+          {/* 原生 ::selection 在 PDF 文本层上会画断，用这一层自绘蓝色选区 */}
+          <div className="pdf-sel-layer" ref={selRef} aria-hidden="true" />
           {highlights && highlights.length > 0 && (
             <div className="pdf-hl-layer" aria-hidden="true">
               {highlights.flatMap((item) =>
