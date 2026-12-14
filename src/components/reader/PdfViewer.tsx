@@ -1064,6 +1064,7 @@ export default function PdfViewer({
         enabled={!error && !!doc}
         busy={markBusy}
         resolve={readPdfSelection}
+        resetKey={`${book.id}|${page}|${scale.toFixed(4)}|${rotation}`}
         onCreate={(kind, target, note) => void createMark(kind, target, note)}
       />
 

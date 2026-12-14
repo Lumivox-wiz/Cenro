@@ -42,6 +42,21 @@ let textLayerSelectionAC: AbortController | null = null;
 let isFirefoxOrModernChromium: boolean | undefined;
 let prevSelectionRange: Range | null = null;
 
+/**
+ * 现代引擎（Chromium ≥148 / Firefox）原生就能跨 span 连续取词，
+ * 不需要 endOfContent 占位层。判定与下方挂载逻辑共用同一份表达式。
+ */
+function isModernSelectionEngine(end: HTMLElement): boolean {
+  if (getComputedStyle(end).getPropertyValue("-moz-user-select") === "none") return true;
+  const brands = (
+    navigator as Navigator & { userAgentData?: { brands: { brand: string; version: string }[] } }
+  ).userAgentData?.brands;
+  const version =
+    brands?.find((b) => b.brand === "Chromium")?.version ??
+    /\bChrome\/(\d+)\b/.exec(navigator.userAgent)?.[1];
+  return !!version && parseInt(version, 10) >= 148;
+}
+
 function resetTextLayerSelection(end: HTMLElement, textLayer: HTMLElement) {
   textLayer.append(end);
   end.style.width = "";
@@ -97,17 +112,7 @@ function enableGlobalSelectionListener() {
         | TextLayerSelectionEntry
         | undefined;
       if (!first) return;
-      isFirefoxOrModernChromium =
-        getComputedStyle(first.end).getPropertyValue("-moz-user-select") === "none";
-      if (!isFirefoxOrModernChromium) {
-        const brands = (
-          navigator as Navigator & { userAgentData?: { brands: { brand: string; version: string }[] } }
-        ).userAgentData?.brands;
-        const version =
-          brands?.find((b) => b.brand === "Chromium")?.version ??
-          /\bChrome\/(\d+)\b/.exec(navigator.userAgent)?.[1];
-        isFirefoxOrModernChromium = !!version && parseInt(version, 10) >= 148;
-      }
+      isFirefoxOrModernChromium = isModernSelectionEngine(first.end);
     }
     // 新版 Chromium 原生就能跨 span 连续取词，不需要挪占位层
     if (isFirefoxOrModernChromium) return;
@@ -144,6 +149,19 @@ function registerTextLayerSelection(container: HTMLElement) {
   const end = document.createElement("div");
   end.className = "endOfContent";
   container.append(end);
+  /*
+   * 现代 Chromium / Firefox 直接不启用这套增强。
+   *
+   * endOfContent 在拖选时会被升到整层（.selecting 时 top:0），它带着
+   * user-select:none：指针一旦离开文字 span（行尾、行间空隙），Chromium
+   * 会把选区终点冻结在离开前的位置——实机表现为「行尾最后一个字选不中」
+   * 和「跨行拖选在行间隙截断」。现代引擎原生支持跨 span 连续取词，
+   * 这段占位层只对旧 Chromium 有意义。
+   */
+  if (isModernSelectionEngine(end)) {
+    end.remove();
+    return;
+  }
   const onMouseDown = () => container.classList.add("selecting");
   container.addEventListener("mousedown", onMouseDown);
   textLayerSelections.set(container, { end, onMouseDown });
