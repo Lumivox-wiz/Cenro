@@ -991,20 +991,44 @@
   transform-origin: 0% 0%;
   user-select: text;
   /*
-   * 直接用 `--font-height`，不再乘 --total-scale-factor。
-   * pdf.js v6 写进来的 `--font-height` 已经是**缩放后**的像素高度
-   * （22px 的标题在 1.64 倍下写的是 22px，不是 13.4px），再乘一次就变成 36px：
-   * 选区比正文大一圈，划线跟着错位。--total-scale-factor 只留给容器尺寸用。
+   * 字号必须乘缩放因子（照官方 text_layer_builder.css）。
+   *
+   * pdf.js 的 TextLayer 用 `viewport.rawDims`（未缩放页面尺寸）计算
+   * `--font-height`，它写进来的是**页面单位**的字高，不是屏幕像素。
+   * 官方的算法是 calc(var(--text-scale-factor) * var(--font-height))；
+   * 之前这里只用了 var(--font-height)，导致文本层在非 100% 缩放下整体偏小：
+   * 命中框只有可见文字的一小部分（部分字/整行选不了），划线也偏细。
    */
   --font-height: 0;
-  font-size: var(--font-height);
+  font-size: calc(var(--text-scale-factor) * var(--font-height));
   --scale-x: 1;
   --rotate: 0deg;
   transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
 }
 
+/*
+ * PDF 文本层的原生选区颜色置透明：Chromium 对带 transform: scaleX 的绝对定位
+ * span 画 ::selection 会出现背景断层（Range 和复制结果都是完整的）。改由
+ * .pdf-sel-layer 自绘连续蓝带，见 lib/pdfSelectionPaint.ts。
+ * 只限 PDF 文本层，不影响其它阅读器的原生选区。
+ */
 .pdf-text-layer ::selection {
+  background: transparent;
+}
+
+/* 自绘视觉选区层：每页一层，坐标是页面百分比，滚动/缩放天然跟随 */
+.pdf-sel-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.pdf-sel-piece {
+  position: absolute;
   background: rgba(64, 140, 255, 0.28);
+  border-radius: 1px;
 }
 
 /*

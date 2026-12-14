@@ -15,6 +15,12 @@ interface Props {
    * PDF 没有这层偏移，改存页码 + 归一化矩形，由调用方给一份实现。
    */
   resolve?: (root: HTMLElement) => SelectionTarget | null;
+  /**
+   * 阅读上下文标识（书 + 页码 + 缩放 + 旋转）。变化时旧选区快照必然失效：
+   * 翻页/缩放会重挂载文本层，节点被移除后 Chromium 不会补发 selectionchange，
+   * 必须主动清掉快照，否则浮条残留、还可能用旧目标落标注。
+   */
+  resetKey?: string;
   onCreate: (kind: "highlight" | "note", target: SelectionTarget, note: string | null) => void;
 }
 
@@ -28,7 +34,7 @@ interface Props {
  * 不接管「选中」这个动作本身：浏览器原生的长按选词、拖选、双击选词
  * 都比自己实现的好用，尤其在有系统选择手柄的移动端。
  */
-export default function SelectionActions({ getRoot, enabled, busy, resolve, onCreate }: Props) {
+export default function SelectionActions({ getRoot, enabled, busy, resolve, resetKey, onCreate }: Props) {
   const [target, setTarget] = useState<SelectionTarget | null>(null);
   const [noteMode, setNoteMode] = useState(false);
   const [draft, setDraft] = useState("");
@@ -37,11 +43,17 @@ export default function SelectionActions({ getRoot, enabled, busy, resolve, onCr
   rootOf.current = getRoot;
   const resolveOf = useRef(resolve);
   resolveOf.current = resolve;
+  // 快照对应的阅读上下文；提交时若与当前 resetKey 不一致，说明快照已过期
+  const targetKey = useRef<string | undefined>(undefined);
+  const resetKeyOf = useRef(resetKey);
+  resetKeyOf.current = resetKey;
   const cardRef = useRef<HTMLDivElement>(null);
   const areaRef = useRef<HTMLTextAreaElement>(null);
   const timer = useRef<number | undefined>(undefined);
+  /** 拖选进行中：此时不弹浮条，否则指针下面会冒出一块可点区域，把拖选打断 */
+  const pointerDown = useRef(false);
 
-  // 选区变化：防抖 140ms，拖动过程里不会疯狂重渲染
+  // 选区变化：防抖 140ms；拖选期间只在松手后才解析并显示
   useEffect(() => {
     if (!enabled) {
       setTarget(null);
@@ -49,23 +61,48 @@ export default function SelectionActions({ getRoot, enabled, busy, resolve, onCr
       return;
     }
 
+    const evaluate = () => {
+      const root = rootOf.current();
+      if (!root) return;
+      const next = (resolveOf.current ?? readSelection)(root);
+      // 选到正文外（工具栏、输入框）就当没选
+      if (next) targetKey.current = resetKeyOf.current;
+      setTarget(next);
+    };
+
     const onSelectionChange = () => {
       // 写笔记时选区必然已经收起，这时候不能再跟着清掉快照
       if (noteMode) return;
+      // 拖选过程中浏览器会连续触发 selectionchange；浮条必须等松手再出现
+      if (pointerDown.current) return;
       window.clearTimeout(timer.current);
-      timer.current = window.setTimeout(() => {
-        const root = rootOf.current();
-        if (!root) return;
-        const next = (resolveOf.current ?? readSelection)(root);
-        // 选到正文外（工具栏、输入框）就当没选
-        setTarget(next);
-      }, 140);
+      timer.current = window.setTimeout(evaluate, 140);
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      // 点在浮条自身上不算（点按钮不该被当成新一轮拖选）
+      if (cardRef.current?.contains(e.target as Node)) return;
+      pointerDown.current = true;
+    };
+
+    const onPointerUp = () => {
+      if (!pointerDown.current) return;
+      pointerDown.current = false;
+      window.clearTimeout(timer.current);
+      // 松手后再等一下，让浏览器把最终选区定下来
+      timer.current = window.setTimeout(evaluate, 60);
     };
 
     document.addEventListener("selectionchange", onSelectionChange);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("pointerup", onPointerUp, true);
+    document.addEventListener("pointercancel", onPointerUp, true);
     return () => {
       window.clearTimeout(timer.current);
       document.removeEventListener("selectionchange", onSelectionChange);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("pointerup", onPointerUp, true);
+      document.removeEventListener("pointercancel", onPointerUp, true);
     };
   }, [enabled, noteMode]);
 
@@ -74,6 +111,17 @@ export default function SelectionActions({ getRoot, enabled, busy, resolve, onCr
     if (!target || noteMode) return;
     return watchRectChange(() => setTarget(null));
   }, [target, noteMode]);
+
+  /*
+   * 翻页 / 缩放 / 旋转 / 换书后，文本层节点会被整体移除：
+   * Chromium 此时不补发 selectionchange，浮条若不主动清掉会一直挂在旧位置，
+   * 且旧快照还能被提交成标注。resetKey 变化即视为上下文失效。
+   */
+  useEffect(() => {
+    setTarget(null);
+    setNoteMode(false);
+    setDraft("");
+  }, [resetKey]);
 
   // 点浮条以外的地方收起。用 pointerdown 而不是 click：
   // 点空白处立刻反应，不用等一次完整的按下-抬起
@@ -101,7 +149,24 @@ export default function SelectionActions({ getRoot, enabled, busy, resolve, onCr
 
   const submit = (kind: "highlight" | "note", note: string | null) => {
     if (!target) return;
-    onCreate(kind, target, note);
+    // 上下文已经变了（翻页/缩放/旋转/换书）：旧快照一律作废
+    if (targetKey.current !== resetKeyOf.current) {
+      setTarget(null);
+      setNoteMode(false);
+      return;
+    }
+    const root = rootOf.current();
+    const fresh = root ? (resolveOf.current ?? readSelection)(root) : null;
+    const selection = window.getSelection();
+    const hasNativeSelection = !!selection && selection.rangeCount > 0 && !selection.isCollapsed;
+    // 原生选区还在却解析不出来：目标已失效，中止提交
+    if (hasNativeSelection && !fresh) {
+      setTarget(null);
+      setNoteMode(false);
+      return;
+    }
+    // 打开笔记输入框会收起原生选区，此时沿用同一上下文里冻结的快照
+    onCreate(kind, fresh ?? target, note);
     setTarget(null);
     setNoteMode(false);
     setDraft("");
